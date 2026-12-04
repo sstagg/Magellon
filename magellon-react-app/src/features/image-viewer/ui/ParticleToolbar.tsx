@@ -13,6 +13,7 @@ import {
     Select,
     MenuItem,
     Tooltip,
+    useMediaQuery,
     CircularProgress,
     Menu,
     Slider,
@@ -27,13 +28,10 @@ import {
     ZoomIn as ZoomInIcon,
     ZoomOut as ZoomOutIcon,
     CenterFocusStrong as CenterFocusStrongIcon,
-    GridOn as GridOnIcon,
-    AutoFixHigh as AutoFixHighIcon,
+        AutoFixHigh as AutoFixHighIcon,
     Settings as SettingsIcon,
     Help as HelpIcon,
     Refresh as RefreshIcon,
-    ContentCopy as CopyIcon,
-    ContentPaste as PasteIcon,
     Download as DownloadIcon,
     SelectAll as SelectAllIcon,
     Brush as BrushIcon,
@@ -43,7 +41,7 @@ import {
     MoreVert,
     RadioButtonUnchecked as RadiusIcon,
 } from '@mui/icons-material';
-import { Move, Lasso, Magnet } from 'lucide-react';
+import { Move, Ruler } from 'lucide-react';
 import type { Tool } from '../lib/useParticleOperations.ts';
 
 const TOOL_LABELS: Record<Tool, string> = {
@@ -57,6 +55,7 @@ const TOOL_LABELS: Record<Tool, string> = {
     sam2:   'SAM2  [S]',
     auto:   'Auto',
     pan:    'Pan',
+    ruler:  'Ruler  [R]',
 };
 import type { ParticlePickingDto } from '../../../entities/particle-picking/types.ts';
 
@@ -99,6 +98,12 @@ export interface ParticleToolbarProps {
     onToggleFullscreen: () => void;
     /** View-only session: show saved picks, hide every action that changes them. */
     readOnly?: boolean;
+    /** The picks dropdown above chooses the record instead (wide screens). */
+    hideRecordSelect?: boolean;
+    /** Class control (for new picks / mark selected), shown after the tools. */
+    classControl?: React.ReactNode;
+    /** Ångström per pixel, to show the circle size as a diameter in Å. */
+    pixelSize?: number;
 }
 
 export const ParticleToolbar: React.FC<ParticleToolbarProps> = ({
@@ -136,7 +141,12 @@ export const ParticleToolbar: React.FC<ParticleToolbarProps> = ({
     onSettingsOpen,
     onHelpOpen,
     readOnly = false,
+    hideRecordSelect = false,
+    classControl,
+    pixelSize,
 }) => {
+    // Tool names next to the icons only when there is room; tooltips always.
+    const wide = useMediaQuery("(min-width:1500px)");
     const [actionsAnchor, setActionsAnchor] = useState<null | HTMLElement>(null);
     const [pickingRecordMenuOpen, setPickingRecordMenuOpen] = useState(false);
 
@@ -146,6 +156,7 @@ export const ParticleToolbar: React.FC<ParticleToolbarProps> = ({
 
                 {/* Picking-record dropdown — each entry is one saved set of
                     particle picks (manual or auto) for this image. */}
+                {!hideRecordSelect && (
                 <Tooltip title={pickingRecordMenuOpen ? '' : "Particle-picking records for this image (manual or auto)"}>
                     <FormControl size="small" sx={{ minWidth: 160, maxWidth: 220 }}>
                         <Select
@@ -169,6 +180,7 @@ export const ParticleToolbar: React.FC<ParticleToolbarProps> = ({
                         </Select>
                     </FormControl>
                 </Tooltip>
+                )}
 
                 {/* Picking-record actions dropdown */}
                 <Tooltip title="Picking record actions">
@@ -195,14 +207,11 @@ export const ParticleToolbar: React.FC<ParticleToolbarProps> = ({
                             <SaveIcon sx={{ fontSize: 18, mr: 1 }} /> Save
                         </MenuItem>
                     )}
+                    {!readOnly && <MenuItem onClick={() => { onSelectAll(); setActionsAnchor(null); }}><SelectAllIcon sx={{ fontSize: 18, mr: 1 }} /> Select all picks</MenuItem>}
+                    {!readOnly && <MenuItem onClick={() => { onDelete(); setActionsAnchor(null); }} disabled={!hasSelection}><DeleteIcon sx={{ fontSize: 18, mr: 1 }} /> Delete selected</MenuItem>}
                     <MenuItem onClick={() => { onExportCoco(); setActionsAnchor(null); }} disabled={!selectedParticlePicking}>
                         <DownloadIcon sx={{ fontSize: 18, mr: 1 }} /> Export as COCO
                     </MenuItem>
-                    {!readOnly && (
-                        <MenuItem disabled={!selectedParticlePicking}>
-                            <DeleteIcon sx={{ fontSize: 18, mr: 1 }} /> Delete
-                        </MenuItem>
-                    )}
                 </Menu>
 
                 <Divider orientation="vertical" flexItem sx={{ mx: 0.25 }} />
@@ -222,30 +231,30 @@ export const ParticleToolbar: React.FC<ParticleToolbarProps> = ({
                     size="small"
                     sx={{ height: 28, '& .MuiToggleButton-root': { px: 0.75 } }}
                 >
-                    <ToggleButton value="add"><Tooltip title="Add (1)"><AddIcon sx={{ fontSize: 16 }} /></Tooltip></ToggleButton>
-                    <ToggleButton value="remove"><Tooltip title="Remove (2)"><RemoveIcon sx={{ fontSize: 16 }} /></Tooltip></ToggleButton>
-                    <ToggleButton value="select"><Tooltip title="Select (3)"><TouchAppIcon sx={{ fontSize: 16 }} /></Tooltip></ToggleButton>
-                    <ToggleButton value="move"><Tooltip title="Move (4)"><Move size={14} /></Tooltip></ToggleButton>
-                    <ToggleButton value="box"><Tooltip title="Box Select (5)"><CropFreeIcon sx={{ fontSize: 16 }} /></Tooltip></ToggleButton>
-                    <ToggleButton value="lasso"><Tooltip title="Lasso Select (L)"><Lasso size={14} /></Tooltip></ToggleButton>
-                    <ToggleButton value="brush"><Tooltip title="Brush (6)"><BrushIcon sx={{ fontSize: 16 }} /></Tooltip></ToggleButton>
-                    <ToggleButton value="sam2"><Tooltip title="SAM2 Click-Pick (S)"><Magnet size={14} /></Tooltip></ToggleButton>
-                    <ToggleButton value="pan"><Tooltip title="Pan"><PanToolIcon sx={{ fontSize: 16 }} /></Tooltip></ToggleButton>
+                    {([
+                        ['add', 'Add', <AddIcon key="i" sx={{ fontSize: 16 }} />, 'Click a particle to add a pick (1)'],
+                        ['remove', 'Remove', <RemoveIcon key="i" sx={{ fontSize: 16 }} />, 'Click a pick to delete it (2)'],
+                        ['move', 'Move', <Move key="i" size={14} />, 'Drag a pick to a new place (4)'],
+                        ['select', 'Select', <TouchAppIcon key="i" sx={{ fontSize: 16 }} />, 'Click picks to select them (3)'],
+                        ['box', 'Box', <CropFreeIcon key="i" sx={{ fontSize: 16 }} />, 'Drag a rectangle to select picks (5)'],
+                        ['ruler', 'Ruler', <Ruler key="i" size={14} />, 'Drag across a particle to measure it in Å (R)'],
+                        ['pan', 'Pan', <PanToolIcon key="i" sx={{ fontSize: 16 }} />, 'Drag to move around the image'],
+                    ] as [Tool, string, React.ReactNode, string][]).map(([value, label, icon, tip]) => (
+                        <ToggleButton key={value} value={value} aria-label={label} sx={{ gap: 0.5, textTransform: 'none', fontSize: '0.72rem' }}>
+                            <Tooltip title={wide ? tip : `${label}: ${tip}`}><Box component="span" sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.5 }}>{icon}{wide && label}</Box></Tooltip>
+                        </ToggleButton>
+                    ))}
                 </ToggleButtonGroup>
 
-                {/* Active tool indicator */}
-                <Chip
-                    label={TOOL_LABELS[tool] ?? tool}
-                    size="small"
-                    color="primary"
-                    variant="outlined"
-                    sx={{ height: 20, fontSize: '0.62rem', ml: 0.5, px: 0.25 }}
-                />
+                {classControl && <>
+                    <Divider orientation="vertical" flexItem sx={{ mx: 0.25 }} />
+                    {classControl}
+                </>}
                 </>}
 
                 <Divider orientation="vertical" flexItem sx={{ mx: 0.25 }} />
 
-                <Tooltip title="Particle radius">
+                <Tooltip title="Circle size: the particle diameter">
                     <Box sx={{
                         display: 'flex',
                         alignItems: 'center',
@@ -265,7 +274,7 @@ export const ParticleToolbar: React.FC<ParticleToolbarProps> = ({
                             sx={{ flex: 1, minWidth: 72 }}
                         />
                         <Chip
-                            label={Math.round(particleRadius)}
+                            label={pixelSize ? `${Math.round(2 * particleRadius * pixelSize)} Å` : `${Math.round(particleRadius)} px`}
                             size="small"
                             variant="outlined"
                             sx={{ height: 20, minWidth: 38, fontSize: '0.62rem' }}
@@ -282,26 +291,17 @@ export const ParticleToolbar: React.FC<ParticleToolbarProps> = ({
 
                 <Divider orientation="vertical" flexItem sx={{ mx: 0.25 }} />
 
-                {/* Clipboard */}
-                <Tooltip title="Select All"><IconButton size="small" onClick={onSelectAll} sx={{ p: 0.25 }}><SelectAllIcon sx={{ fontSize: 16 }} /></IconButton></Tooltip>
-                <Tooltip title="Copy"><span><IconButton size="small" onClick={onCopy} disabled={!hasSelection} sx={{ p: 0.25 }}><CopyIcon sx={{ fontSize: 16 }} /></IconButton></span></Tooltip>
-                <Tooltip title="Paste"><span><IconButton size="small" onClick={onPaste} disabled={!hasCopied} sx={{ p: 0.25 }}><PasteIcon sx={{ fontSize: 16 }} /></IconButton></span></Tooltip>
-                <Tooltip title="Delete"><span><IconButton size="small" onClick={onDelete} disabled={!hasSelection} sx={{ p: 0.25 }}><DeleteIcon sx={{ fontSize: 16 }} /></IconButton></span></Tooltip>
-
-                <Divider orientation="vertical" flexItem sx={{ mx: 0.25 }} />
                 </>}
 
                 {/* Zoom */}
                 <Tooltip title="Zoom In"><IconButton size="small" onClick={onZoomIn} sx={{ p: 0.25 }}><ZoomInIcon sx={{ fontSize: 16 }} /></IconButton></Tooltip>
                 <Tooltip title="Zoom Out"><IconButton size="small" onClick={onZoomOut} sx={{ p: 0.25 }}><ZoomOutIcon sx={{ fontSize: 16 }} /></IconButton></Tooltip>
                 <Tooltip title="Reset"><IconButton size="small" onClick={onZoomReset} sx={{ p: 0.25 }}><CenterFocusStrongIcon sx={{ fontSize: 16 }} /></IconButton></Tooltip>
-                <Chip label={`${(zoom * 100).toFixed(0)}%`} size="small" variant="outlined" sx={{ height: 20, fontSize: '0.65rem' }} />
 
                 <Box sx={{ flex: 1 }} />
 
                 {/* Right side */}
-                <Tooltip title="Grid (G)"><IconButton size="small" onClick={onToggleGrid} color={showGrid ? "primary" : "default"} sx={{ p: 0.25 }}><GridOnIcon sx={{ fontSize: 16 }} /></IconButton></Tooltip>
-                {!readOnly && <>
+                {!readOnly && !hideRecordSelect && <>
                 <Tooltip title="Auto-pick"><IconButton size="small" onClick={onAutoPickRun} disabled={isAutoPickingRunning} color="primary" sx={{ p: 0.25 }}><AutoFixHighIcon sx={{ fontSize: 16 }} /></IconButton></Tooltip>
                 <Tooltip title="Settings"><IconButton size="small" onClick={onSettingsOpen} sx={{ p: 0.25 }}><SettingsIcon sx={{ fontSize: 16 }} /></IconButton></Tooltip>
                 </>}

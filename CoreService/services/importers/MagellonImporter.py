@@ -191,7 +191,7 @@ class MagellonImporter(BaseImporter):
         self._step_totals = {
             "png": len(self.task_dto_list),
             "fft": len(self.task_dto_list),
-            "ctf": sum(1 for t in self.task_dto_list if t.pixel_size and (t.pixel_size * 10 ** 10) <= 5),
+            "ctf": sum(1 for t in self.task_dto_list if t.pixel_size and (t.pixel_size * (t.binning_x or 1) * 10 ** 10) <= 5),
             "motioncor": sum(1 for t in self.task_dto_list if self._has_motioncor_input(t)),
         }
         try:
@@ -235,7 +235,7 @@ class MagellonImporter(BaseImporter):
             ctf_sent = self.compute_ctf_task(task_dto.image_path, task_dto)
             if ctf_sent:
                 self._step_counts["ctf"] += 1
-            elif task_dto.pixel_size and task_dto.pixel_size * 10 ** 10 <= 5:
+            elif task_dto.pixel_size and task_dto.pixel_size * (task_dto.binning_x or 1) * 10 ** 10 <= 5:
                 problems.append(("CTF", "Could not send the image to the CTF plugin"))
 
             motioncor_sent = self.compute_motioncor_task(task_dto.image_path, task_dto)
@@ -334,7 +334,7 @@ class MagellonImporter(BaseImporter):
 
     def compute_ctf_task(self, abs_file_path: str, task_dto: ImportTaskDto) -> bool:
         try:
-            if (task_dto.pixel_size * 10 ** 10) <= 5:
+            if (task_dto.pixel_size * (task_dto.binning_x or 1) * 10 ** 10) <= 5:
                 return bool(dispatch_ctf_task(task_dto.task_id, abs_file_path, task_dto))
         except Exception as e:
             logger.error("CTF dispatch failed for %s: %s", abs_file_path, e)

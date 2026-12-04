@@ -349,6 +349,8 @@ class ParticlePickingDto(BaseModel):
     data_json: Optional[Json] = None
     status: Optional[int] = None
     type: Optional[int] = None
+    # [rows, cols] of the image the picks are measured on
+    image_shape: Optional[List[int]] = Field(default=None, min_length=2, max_length=2)
 
 
 

@@ -46,10 +46,15 @@ def find_session(name: str) -> Optional[Msession]:
 
 
 def other_jobs(session_id, job_id) -> int:
-    """How many jobs besides ``job_id`` wrote into this session."""
+    """How many jobs besides ``job_id`` wrote into this session.
+
+    An export only reads it, so it doesn't count."""
     db = session_local()
     try:
-        return (db.query(ImageJob).filter(ImageJob.msession_id == str(session_id), ImageJob.oid != job_id).count())
+        return (db.query(ImageJob)
+                .filter(ImageJob.msession_id == str(session_id), ImageJob.oid != job_id,
+                        or_(ImageJob.plugin_id.is_(None), ImageJob.plugin_id != "session-export"))
+                .count())
     finally:
         db.close()
 

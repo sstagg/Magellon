@@ -47,8 +47,11 @@ export interface ParticleSettingsDrawerProps {
     /** Opens the batch-run modal so the user can pick the cohort of images. */
     onRunBatch?: (backend: string) => void;
     isRunning: boolean;
-    onPreviewParticles: (particles: Point[]) => void;
-    onAcceptParticles: () => void;
+    /** `imageShape` is [rows, cols] of the full image the picks are measured on. */
+    onPreviewParticles: (particles: Point[], imageShape?: [number, number]) => void;
+    onAcceptParticles: (backend?: string) => void;
+    /** Save or Discard pressed outside the panel (e.g. the banner above the image). */
+    externalAction?: { kind: 'accept' | 'discard'; nonce: number } | null;
     onDiscardParticles: () => void;
     imageName: string | null;
     /** Session of the selected image — lets the backend resolve the MRC path. */

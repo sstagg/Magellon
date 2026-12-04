@@ -8,4 +8,6 @@ export interface ParticlePickingDto {
     data_json?: unknown; // arbitrary JSON payload
     status?: number | null;
     type?: number | null;
+    /** [rows, cols] of the image the picks are measured on; sent when saving. */
+    image_shape?: [number, number] | null;
 }

@@ -30,10 +30,12 @@ export const ParticleSessionDialog: React.FC<{
     ImageDto: ImageInfoDto;
     /** Called with the new record, so the caller can select it right away. */
     onCreated?: (record: ParticlePickingDto) => void;
-}> = ({ open, onClose, ImageDto, onCreated }) => {
+    /** Names already used on this image; a new name must differ. */
+    existingNames?: string[];
+}> = ({ open, onClose, ImageDto, onCreated, existingNames = [] }) => {
     const [name, setName] = useState('');
     const [loading, setLoading] = useState(false);
-    const [showError, setShowError] = useState(false);
+    const [showError, setShowError] = useState<string | false>(false);
     const [showSuccess] = useState(false);
     const mutation = useCreateParticlePickingMutation();
 
@@ -44,11 +46,13 @@ export const ParticleSessionDialog: React.FC<{
 
     const handleCreate = async () => {
         if (name.trim() === '') {
-            setShowError(true);
+            setShowError('Please enter a name.');
+        } else if (existingNames.some((n) => n.trim().toLowerCase() === name.trim().toLowerCase())) {
+            setShowError(`“${name.trim()}” already exists on this image. Choose another name.`);
         } else {
             try {
                 setLoading(true); // Set loading to true
-                const created = await mutation.mutateAsync({ metaName: name.trim(), imageName: ImageDto?.oid });
+                const created = await mutation.mutateAsync({ metaName: name.trim(), imageName: ImageDto?.oid, lookupImageName: ImageDto?.name });
                 // Select the new record and close, so picks made next go into
                 // it and Save stores them. (Left open and unselected, picks had
                 // no record to go to and Save stayed disabled.)
@@ -58,6 +62,7 @@ export const ParticleSessionDialog: React.FC<{
                 onClose();
             } catch (error) {
                 console.error('Error:', error);
+                setShowError((error as Error)?.message || 'Could not create the picks. Please try again.');
             } finally {
                 setLoading(false); // Reset loading state
             }
@@ -66,19 +71,19 @@ export const ParticleSessionDialog: React.FC<{
     return (
         <>
             <Dialog open={open} onClose={onClose} aria-labelledby="form-dialog-title">
-            <DialogTitle id="form-dialog-title">Create Particle Picking</DialogTitle>
+            <DialogTitle id="form-dialog-title">Create new picks</DialogTitle>
             <DialogContent>
                 <TextField
-                    error={showError}
+                    error={!!showError}
                     autoFocus
                     margin="dense"
                     id="name"
-                    label="Name"
+                    label="Name (must be unique on this image)"
                     type="text"
                     fullWidth
                     value={name}
                     onChange={handleTextChange}
-                    helperText={showError ? "You have not entered a name" : ""}
+                    helperText={showError || "You’ll pick particles by hand on this image."}
                 />
                 {loading && <CircularProgress />}
                 {/*{showError && <Alert severity="error">You have not entered a name</Alert>}*/}
@@ -89,10 +94,10 @@ export const ParticleSessionDialog: React.FC<{
 
             <DialogActions>
                 <Button onClick={onClose} color="primary">
-                    Close
+                    Cancel
                 </Button>
                 <Button onClick={handleCreate} color="primary">
-                    Create
+                    Save
                 </Button>
             </DialogActions>
 

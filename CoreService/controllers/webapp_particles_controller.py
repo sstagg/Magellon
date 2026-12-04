@@ -5,6 +5,7 @@ from datetime import datetime
 from typing import List
 from uuid import UUID
 
+import mrcfile
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.exc import NoResultFound
 from sqlalchemy.orm import Session
@@ -139,6 +140,26 @@ def get_image_particles(
 
 
 
+@particles_router.get('/image-shape/{image_oid}', summary="[rows, cols] of the full image")
+def get_image_shape(
+    image_oid: UUID,
+    db: Session = Depends(get_db),
+    user_id: UUID = Depends(get_current_user_id)
+):
+    """The stored image's real size, read from its MRC header: the space
+    particle picks are measured in (the picture on screen is a small copy)."""
+    image = db.query(Image).filter(Image.oid == image_oid).first()
+    if not image:
+        raise HTTPException(status_code=404, detail="Image not found")
+    if image.session_id and not check_session_access(user_id, image.session_id, action="read"):
+        raise HTTPException(status_code=403, detail="Access denied to this image")
+    try:
+        with mrcfile.open(image.path, header_only=True, permissive=True) as mrc:
+            return {"image_shape": [int(mrc.header.ny), int(mrc.header.nx)]}
+    except (OSError, TypeError, ValueError):
+        raise HTTPException(status_code=404, detail="The image file could not be read")
+
+
 @particles_router.get('/particles/{oid}', summary="gets an image particles json by its unique id")
 async def get_image_particle_by_id(
     oid: UUID,
@@ -198,6 +219,15 @@ async def update_particle_picking(
 
         if body_req.data:
             image_meta_data.data_json = json.loads(body_req.data)
+        if body_req.image_shape:
+            # Without this the picks' scale is unknown when they are reloaded.
+            try:
+                meta = json.loads(image_meta_data.data) if image_meta_data.data else {}
+            except ValueError:
+                meta = {}
+            meta = meta if isinstance(meta, dict) else {}
+            meta["image_shape"] = body_req.image_shape
+            image_meta_data.data = json.dumps(meta)
 
         # db_session.merge(body_req)
         db_session.commit()
@@ -207,3 +237,35 @@ async def update_particle_picking(
         db_session.rollback()
         raise HTTPException(status_code=500, detail=f"Error updating Particle picking : {str(e)}")
     return image_meta_data
+
+
+@particles_router.delete("/particle-pickings/{oid}", summary="Delete a set of particle picks")
+async def delete_particle_picking(
+    oid: UUID,
+    db_session: Session = Depends(get_db),
+    user_id: UUID = Depends(get_current_user_id),
+):
+    """
+    Delete one particle-picking record (a set of picks on one image).
+
+    **Requires:** Authentication
+    **Security:** User must have write access to the image's session.
+    Only picking records (type 5) can be deleted here.
+    """
+    record = db_session.query(ImageMetaData).filter(ImageMetaData.oid == oid, ImageMetaData.type == 5).first()
+    if not record:
+        raise HTTPException(status_code=404, detail="Picks not found")
+    if record.image_id:
+        db_image = db_session.query(Image).filter(Image.oid == record.image_id).first()
+        if db_image and db_image.session_id and not check_session_access(user_id, db_image.session_id, action="write"):
+            logger.warning(f"SECURITY: User {user_id} denied deleting particle picking {oid}")
+            raise HTTPException(status_code=403, detail="Access denied to delete these picks")
+    name = record.name
+    try:
+        db_session.delete(record)
+        db_session.commit()
+    except Exception as e:
+        db_session.rollback()
+        raise HTTPException(status_code=500, detail=f"Error deleting picks: {e}")
+    logger.info(f"User {user_id} deleted particle picking {oid} ({name})")
+    return {"deleted": str(oid), "name": name}

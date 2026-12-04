@@ -28,7 +28,7 @@ export const ResultsActions: React.FC<ResultsActionsProps> = ({ count, onDiscard
             </Button>
             <Button variant="contained" size="small" startIcon={<AcceptIcon sx={{ fontSize: 12 }} />}
                 onClick={onAccept} sx={{ textTransform: 'none', fontSize: '0.7rem', py: 0.25, flex: 1 }}>
-                Accept
+                Save
             </Button>
         </Box>
     </>

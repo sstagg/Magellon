@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import type {
     SelectChangeEvent} from '@mui/material';
 import {
@@ -6,6 +6,10 @@ import {
     Paper,
     Stack,
     Alert,
+    Button,
+    MenuItem,
+    Select,
+    Typography,
     Snackbar,
     SpeedDial,
     SpeedDialAction,
@@ -13,6 +17,13 @@ import {
     LinearProgress,
     useTheme,
     useMediaQuery,
+    Tooltip,
+    IconButton,
+    Chip,
+    Dialog,
+    DialogTitle,
+    DialogContent,
+    DialogActions,
 } from '@mui/material';
 import {
     Save as SaveIcon,
@@ -22,6 +33,9 @@ import {
     Close as CloseIcon,
     CheckCircle as CheckCircleIcon,
     Help as HelpIcon,
+    ViewSidebarOutlined as PanelOpenIcon,
+    LastPage as PanelCloseIcon,
+    Lock as LockIcon,
 } from '@mui/icons-material';
 import { Circle } from 'lucide-react';
 import { ParticleSessionDialog } from './ParticleSessionDialog.tsx';
@@ -33,10 +47,15 @@ import type { Point, ParticleClass, Tool } from '../lib/useParticleOperations.ts
 import { useParticleOperations } from '../lib/useParticleOperations.ts';
 import { ParticleCanvas } from './ParticleCanvas.tsx';
 import { ParticleToolbar } from './ParticleToolbar.tsx';
-import { ParticleStatsBar } from './ParticleStatsBar.tsx';
 import { ParticleSettingsPanel } from './ParticleSettingsDrawer.tsx';
 import { ParticleHelpDialog } from './ParticleHelpDialog.tsx';
 import { BatchRunDialog } from './BatchRunDialog.tsx';
+import { PicksDropdown } from './PicksDropdown.tsx';
+import type { PicksSet } from './PicksDropdown.tsx';
+import { PickStatistics, useSessionRuns } from './PickStatistics.tsx';
+import type { ImageSetRow } from './PickStatistics.tsx';
+import { isAutomaticRecord, layerColor, recordPoints, useLayerPrefs } from '../model/pickLayers.ts';
+import { createParticlePickingEntity, deleteParticlePicking } from '../../particle-picking/api/ParticlePickingRestService.ts';
 import { useSidePanelStore } from '../../../shared/lib/stores/useBottomPanelStore.ts';
 import { useSettingsPanelSlot } from '../../../shared/lib/stores/useSettingsPanelSlot.ts';
 import { apiErrorMessage } from '../../../shared/api/apiError.ts';
@@ -57,6 +76,10 @@ interface ParticlePickingTabProps {
     handleClose: () => void;
     handleIppUpdate: (ipp: ParticlePickingDto) => void;
 }
+
+/** Picks that belong to a preview (or its retune / session training), not yet kept. */
+const isPreviewPick = (p: Point) =>
+    !!p.id && (p.id.startsWith('preview-') || p.id.startsWith('retune-') || p.id.startsWith('trained-'));
 
 export const ParticlePickingTab: React.FC<ParticlePickingTabProps> = ({
     selectedImage,
@@ -85,6 +108,22 @@ export const ParticlePickingTab: React.FC<ParticlePickingTabProps> = ({
     // picks but not run, add, edit or save them (the backend refuses those).
     const sessionAccess = useSessionAccess(sessionName);
     const readOnly = !sessionAccess.canWrite;
+    // Layers: show/hide and lock per picking record (a browser setting).
+    const layerPrefs = useLayerPrefs();
+    const activeLocked = !readOnly && layerPrefs.isLocked(selectedParticlePicking);
+    // Editing is off for viewers, and on a locked layer.
+    const editLocked = readOnly || activeLocked;
+    // Side panel: Settings (auto-pick only) | Statistics.
+    const [panelTab, setPanelTab] = useState<'settings' | 'statistics'>('statistics');
+    // Auto-pick was started: Settings is usable even while a set picked by hand is open.
+    const [autoPickMode, setAutoPickMode] = useState(false);
+    // Save / Discard pressed in the banner, passed on to the settings panel.
+    const [previewAction, setPreviewAction] = useState<{ kind: 'accept' | 'discard'; nonce: number } | null>(null);
+    // Bumped after every save, so the statistics reload.
+    const [statsKey, setStatsKey] = useState(0);
+    const pixelSize = (selectedImage as { pixelSize?: number } | null)?.pixelSize;
+    const validPixelSize = typeof pixelSize === 'number' && pixelSize > 0 ? pixelSize : undefined;
+    const sessionRuns = useSessionRuns(sessionName, statsKey);
 
     // UI-only state (display controls, not sent to backend)
     const [tool, setTool] = useState<Tool>('add');
@@ -99,7 +138,6 @@ export const ParticlePickingTab: React.FC<ParticlePickingTabProps> = ({
 
     const PARTICLE_OPACITY = 0.8;
     const SHOW_CROSSHAIR = true;
-    const SHOW_STATS = true;
 
     // Settings panel — opens in the app-level SidePanelArea (same as Jobs/Logs)
     const { activePanel, togglePanel } = useSidePanelStore();
@@ -141,6 +179,9 @@ export const ParticlePickingTab: React.FC<ParticlePickingTabProps> = ({
 
     // Preview state — particles shown on canvas before committing
     const [previewParticles, setPreviewParticles] = useState<Point[] | null>(null);
+    // A preview's score map and settings live in the Settings tab: show it.
+    const hasPreview = !!previewParticles;
+    useEffect(() => { if (hasPreview) setPanelTab('settings'); }, [hasPreview]);
     const [lastResultCount, setLastResultCount] = useState<number | null>(null);
 
     const [snackbar, setSnackbar] = useState<{ open: boolean; message: string; severity: 'success' | 'error' | 'info' | 'warning' }>({
@@ -174,6 +215,8 @@ export const ParticlePickingTab: React.FC<ParticlePickingTabProps> = ({
         autoPickingProgress,
         imageShape,
         setImageShape,
+        setNaturalShape,
+        scaleUnknown,
         undo,
         redo,
         selectAll,
@@ -211,6 +254,140 @@ export const ParticlePickingTab: React.FC<ParticlePickingTabProps> = ({
     const PARTICLE_RADIUS = customParticleRadius ?? DEFAULT_PARTICLE_RADIUS;
     const PARTICLE_RADIUS_MAX = imageShape ? Math.max(64, Math.round(imageShape[1] / 8)) : 256;
 
+    // --- Layers: the image's picking records ---
+    const records = useMemo(
+        () => (Array.isArray(ImageParticlePickings) ? ImageParticlePickings : []),
+        [ImageParticlePickings]);
+    const activeOid = selectedParticlePicking?.oid ?? null;
+    // A selection only belongs to Select / Box: switching to another tool
+    // clears it, so the class control goes back to "Class for new picks".
+    useEffect(() => {
+        if (tool !== 'select' && tool !== 'box') setSelectedParticles(new Set());
+    }, [tool]); // eslint-disable-line react-hooks/exhaustive-deps
+
+    const layers: PicksSet[] = records.map((record, index) => ({
+        oid: record.oid,
+        name: record.name ?? 'untitled',
+        color: layerColor(index),
+        count: record.oid === activeOid ? particles.length : recordPoints(record).length,
+        automatic: isAutomaticRecord(record),
+        active: record.oid === activeOid,
+        visible: layerPrefs.isVisible(record.oid, activeOid),
+        locked: layerPrefs.isLocked(record),
+    }));
+    const imageRows: ImageSetRow[] = records.map((record) => {
+        const points = record.oid === activeOid ? (previewParticles ? particles.filter((p) => !isPreviewPick(p)) : particles) : recordPoints(record);
+        const automatic = isAutomaticRecord(record);
+        const classes: Record<string, number> = {};
+        for (const p of points) { const c = String(p.class ?? '1'); classes[c] = (classes[c] ?? 0) + 1; }
+        return { oid: record.oid, name: record.name ?? 'untitled', total: points.length, classes: automatic && !points.some((p) => p.type === 'manual') ? null : classes, active: record.oid === activeOid };
+    });
+    const activeAutomatic = !!selectedParticlePicking && isAutomaticRecord(selectedParticlePicking);
+    // Settings only matter for auto-pick: off for a set picked by hand.
+    const settingsEnabled = !readOnly && (autoPickMode || !!previewParticles || !selectedParticlePicking || activeAutomatic);
+    const sessionTotal = sessionRuns.runs?.find((r) => r.name === selectedParticlePicking?.name)?.particle_count;
+
+    const overlays = layers
+        .filter((l) => l.visible && !l.active)
+        .map((l) => ({
+            oid: l.oid,
+            color: l.color,
+            points: recordPoints(records.find((r) => r.oid === l.oid)),
+        }));
+
+    // --- Saving automatically ---
+    // Picks save a moment after each change, on an unlocked layer, except
+    // while a preview is on screen (a preview is only kept by Accept).
+    const [saveState, setSaveState] = useState<'saved' | 'unsaved' | 'saving' | 'error'>('saved');
+    const autosaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+    useEffect(() => {
+        if (autosaveTimer.current) clearTimeout(autosaveTimer.current);
+        if (!selectedParticlePicking || editLocked || previewParticles) return;
+        const saved = records.find((r) => r.oid === selectedParticlePicking.oid);
+        const savedSignature = JSON.stringify(recordPoints(saved).map((p) => [Math.round(p.x), Math.round(p.y), p.class ?? '1']));
+        const currentSignature = JSON.stringify(particles.map((p) => [Math.round(p.x), Math.round(p.y), p.class ?? '1']));
+        if (!saved || savedSignature === currentSignature) {
+            setSaveState((prev) => (prev === 'saving' ? prev : 'saved'));
+            return;
+        }
+        setSaveState('unsaved');
+        autosaveTimer.current = setTimeout(async () => {
+            setSaveState('saving');
+            const ok = await handleSave();
+            setSaveState(ok === false ? 'error' : 'saved');
+            if (ok !== false) setStatsKey((k) => k + 1);
+        }, 1200);
+        return () => {
+            if (autosaveTimer.current) clearTimeout(autosaveTimer.current);
+        };
+    }, [particles, selectedParticlePicking?.oid, editLocked, previewParticles, records]); // eslint-disable-line react-hooks/exhaustive-deps
+
+    const activateLayer = useCallback((oid: string) => {
+        const record = records.find((r) => r.oid === oid);
+        if (record) {
+            setSelectedParticlePicking(record);
+            setAutoPickMode(false);
+            setPanelTab(isAutomaticRecord(record) ? 'settings' : 'statistics');
+        }
+    }, [records, setSelectedParticlePicking]);
+
+    const toggleLock = useCallback((oid: string) => {
+        const record = records.find((r) => r.oid === oid);
+        if (!record) return;
+        const locked = layerPrefs.isLocked(record);
+        layerPrefs.setLocked(oid, !locked);
+        showSnackbar(locked ? `“${record.name}” unlocked: changes save automatically` : `“${record.name}” locked`, 'info');
+    }, [records, layerPrefs]); // eslint-disable-line react-hooks/exhaustive-deps
+
+    // Delete a set of picks (asks first).
+    const [deleteTarget, setDeleteTarget] = useState<ParticlePickingDto | null>(null);
+    const [deleting, setDeleting] = useState(false);
+    const confirmDelete = useCallback(async () => {
+        if (!deleteTarget) return;
+        setDeleting(true);
+        try {
+            if (deleteTarget.oid === selectedParticlePicking?.oid) {
+                if (autosaveTimer.current) clearTimeout(autosaveTimer.current);
+                setSelectedParticlePicking(null);
+            }
+            await deleteParticlePicking(deleteTarget.oid);
+            showSnackbar(`Deleted “${deleteTarget.name}”`, 'success');
+            setDeleteTarget(null);
+            await onParticlePickingLoad();
+            setStatsKey((k) => k + 1);
+        } catch (err) {
+            showSnackbar(`Could not delete: ${apiErrorMessage(err, 'unknown error')}`, 'error');
+        } finally {
+            setDeleting(false);
+        }
+    }, [deleteTarget, selectedParticlePicking?.oid, setSelectedParticlePicking, onParticlePickingLoad]); // eslint-disable-line react-hooks/exhaustive-deps
+
+    /** Save a preview as a new set of picks, named after the picker and the
+     *  time (e.g. “Topaz · 24 Nov 14:05”), locked against accidental edits. */
+    const keepPreview = useCallback(async (backend?: string): Promise<string | null> => {
+        if (!selectedImage?.oid) return null;
+        const b = (backend || '').toLowerCase();
+        const picker = b.includes('topaz') ? 'Topaz' : b.includes('template') ? 'Template Picker' : backend ? backend : 'Auto-pick';
+        const stamp = new Date().toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }).replace(',', '');
+        let name = `${picker} · ${stamp}`;
+        const taken = new Set(records.map((r) => (r.name ?? '').toLowerCase()));
+        for (let i = 2; taken.has(name.toLowerCase()); i++) name = `${picker} · ${stamp} (${i})`;
+        try {
+            const created = await createParticlePickingEntity(name, selectedImage.oid, selectedImage.name);
+            // Saved picks get ordinary ids, so they're no longer treated as a preview.
+            const keep = particles.filter(isPreviewPick).map((p) => ({ ...p, id: String(p.id).replace(/^(preview|retune|trained)-/, 'auto-') }));
+            setSelectedParticlePicking({ ...created, data_json: keep, temp: JSON.stringify(keep), image_shape: imageShape } as ParticlePickingDto);
+            layerPrefs.setLocked(created.oid, true);
+            const ok = await handleSave();
+            await onParticlePickingLoad();
+            setStatsKey((k) => k + 1);
+            setAutoPickMode(false);
+            return ok === false ? null : name;
+        } catch {
+            return null;
+        }
+    }, [records, selectedImage?.oid, particles, imageShape, layerPrefs, handleSave, onParticlePickingLoad, setSelectedParticlePicking]);
+
     useEffect(() => {
         setCustomParticleRadius(null);
     }, [selectedImage?.oid]);
@@ -229,7 +406,7 @@ export const ParticlePickingTab: React.FC<ParticlePickingTabProps> = ({
     const handleKeyDown = useCallback((e: KeyboardEvent) => {
         const tag = (e.target as HTMLElement)?.tagName?.toLowerCase();
         if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
-        if (readOnly) return;  // every shortcut here edits picks or switches editing tools
+        if (editLocked) return;  // every shortcut here edits picks or switches editing tools
 
         const ctrl = e.ctrlKey || e.metaKey;
 
@@ -241,28 +418,24 @@ export const ParticlePickingTab: React.FC<ParticlePickingTabProps> = ({
                 case '4': setTool('move'); break;
                 case '5': setTool('box'); break;
                 case '6': setTool('brush'); break;
-                case 'l': case 'L': setTool('lasso'); break;
                 case 's': case 'S': setTool('sam2'); break;
-                case 'g': case 'G': setShowGrid((v) => !v); break;
+                case 'r': case 'R': setTool('ruler'); break;
                 case 'h': case 'H': setHelpOpen(true); break;
                 case '+': case '=': setZoom((z) => Math.min(z * 1.2, 5)); break;
                 case '-': setZoom((z) => Math.max(z / 1.2, 0.2)); break;
                 case '0': setZoom(1); break;
+                case 'Delete': case 'Backspace': deleteSelected(); break;
             }
         } else if (ctrl && !e.shiftKey) {
             switch (e.key.toLowerCase()) {
                 case 'z': undo(); e.preventDefault(); break;
                 case 'a': selectAll(); e.preventDefault(); break;
-                case 'c': copySelected(); e.preventDefault(); break;
-                case 'v': pasteParticles(); e.preventDefault(); break;
                 case 's': handleSave(); e.preventDefault(); break;
             }
         } else if (ctrl && e.shiftKey) {
             if (e.key.toLowerCase() === 'z') { redo(); e.preventDefault(); }
-        } else if (e.key === 'Delete' || e.key === 'Backspace') {
-            deleteSelected();
         }
-    }, [undo, redo, selectAll, copySelected, pasteParticles, deleteSelected, handleSave, readOnly]);
+    }, [undo, redo, selectAll, deleteSelected, handleSave, editLocked]);
 
     useEffect(() => {
         document.addEventListener('keydown', handleKeyDown);
@@ -290,6 +463,36 @@ export const ParticlePickingTab: React.FC<ParticlePickingTabProps> = ({
             return;
         }
         setContent(
+            <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1.5, p: 1.5, height: '100%', minHeight: 0 }}>
+            <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, flexShrink: 0 }}>
+            <Box sx={{ flex: 1, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 0.5, p: 0.5, borderRadius: 2, bgcolor: 'background.default' }} role="tablist">
+                {(['settings', 'statistics'] as const).map((t) => (
+                    <Button key={t} role="tab" aria-selected={panelTab === t} size="small"
+                        variant={panelTab === t ? 'contained' : 'text'}
+                        onClick={() => setPanelTab(t)}
+                        sx={{ opacity: t === 'settings' && !settingsEnabled ? 0.6 : 1 }}>
+                        {t === 'settings' ? 'Settings' : 'Statistics'}
+                    </Button>
+                ))}
+            </Box>
+            <Tooltip title="Close the panel">
+                <IconButton size="small" aria-label="Close panel" data-testid="panel-close" onClick={() => togglePanel('settings')}>
+                    <CloseIcon fontSize="small" />
+                </IconButton>
+            </Tooltip>
+            </Box>
+            {panelTab === 'statistics' && (
+                <Box sx={{ flex: 1, minHeight: 0, overflow: 'auto' }}>
+                <PickStatistics sessionName={sessionName} imageRows={imageRows} session={sessionRuns} />
+                </Box>
+            )}
+            {panelTab === 'settings' && !settingsEnabled && (
+                <Alert severity="info" icon={false} data-testid="settings-off">
+                    <Typography variant="subtitle2">No settings for picks by hand</Typography>
+                    Settings are for auto-pick. To run one, click <strong>Auto-pick</strong> above the image.
+                </Alert>
+            )}
+            <Box sx={{ display: panelTab === 'settings' && settingsEnabled ? 'flex' : 'none', flexDirection: 'column', flex: 1, minHeight: 0, mx: -1.5, mb: -1.5 }}>
             <ParticleSettingsPanel
                 open={settingsOpen}
                 pickerParams={pickerParams}
@@ -298,28 +501,27 @@ export const ParticlePickingTab: React.FC<ParticlePickingTabProps> = ({
                 onDispatch={(targetBackend, ippName) => dispatchPick({ targetBackend, ippName })}
                 onRunBatch={sessionName ? (backend) => { setBatchBackend(backend); setBatchDialogOpen(true); } : undefined}
                 isRunning={isAutoPickingRunning}
-                onPreviewParticles={(pts) => {
+                onPreviewParticles={(pts, shape) => {
+                    // Picks are measured on the full image: size the canvas to it.
+                    if (shape && shape[0] > 0 && shape[1] > 0) setImageShape(shape);
+                    // Show the preview next to the layer's own picks (a retune
+                    // replaces the previous preview), so Discard gets them back.
                     setPreviewParticles(pts);
-                    handleParticlesUpdate(pts);
+                    handleParticlesUpdate([...particles.filter((p) => !isPreviewPick(p)), ...pts]);
                 }}
-                onAcceptParticles={async () => {
+                externalAction={previewAction}
+                onAcceptParticles={async (backend) => {
+                    // Save keeps the preview as a new set with a timestamped name.
+                    const name = await keepPreview(backend);
                     setPreviewParticles(null);
                     setLastResultCount(null);
-                    // Accept keeps the picks: save them into the selected record.
-                    if (!selectedParticlePicking) {
-                        showSnackbar('Choose or create a picking record, then Save (Ctrl+S) to keep these picks.', 'warning');
-                        return;
-                    }
-                    const saved = await handleSave();
-                    showSnackbar(saved === false
-                        ? `Could not save the picks to "${selectedParticlePicking.name}". Try Save (Ctrl+S) again.`
-                        : `Picks saved to "${selectedParticlePicking.name}"`,
-                        saved === false ? 'error' : 'success');
+                    showSnackbar(name
+                        ? `Picks saved to “${name}”`
+                        : 'Could not save the picks. Try Accept again.',
+                        name ? 'success' : 'error');
                 }}
                 onDiscardParticles={() => {
-                    const kept = particles.filter(p =>
-                        !p.id?.startsWith('preview-') && !p.id?.startsWith('retune-')
-                    );
+                    const kept = particles.filter((p) => !isPreviewPick(p));
                     handleParticlesUpdate(kept);
                     setPreviewParticles(null);
                     setLastResultCount(null);
@@ -332,10 +534,13 @@ export const ParticlePickingTab: React.FC<ParticlePickingTabProps> = ({
                 currentParticleCount={particles.length}
                 currentParticles={particles}
             />
+            </Box>
+            </Box>
         );
     // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [settingsOpen, pickerParams, isAutoPickingRunning, autoPickingProgress, lastResultCount,
-        particles, selectedImage, previewParticles, sessionName, selectedParticlePicking?.name, readOnly]);
+        particles, selectedImage, previewParticles, sessionName, selectedParticlePicking?.name, readOnly,
+        panelTab, settingsEnabled, previewAction, sessionRuns.runs, sessionRuns.loading, sessionRuns.error, records]);
 
     const handleExportCoco = async () => {
         if (!selectedParticlePicking?.oid) {
@@ -375,7 +580,82 @@ export const ParticlePickingTab: React.FC<ParticlePickingTabProps> = ({
     };
 
     return (
-        <Stack spacing={3} sx={{ height: '100%' }}>
+        <Stack spacing={0.75} sx={{ height: '100%' }}>
+            {/* Picks on this image + how to make new ones */}
+            {!isMobile && (
+                <Stack direction="row" spacing={1} sx={{ alignItems: "center", minWidth: 0 }} data-testid="picks-row">
+                    <PicksDropdown
+                        sets={layers}
+                        previewLabel={previewParticles ? 'Preview' : null}
+                        onOpenSet={activateLayer}
+                        onToggleVisible={layerPrefs.toggleVisible}
+                        onToggleLock={toggleLock}
+                        onDeleteSet={readOnly ? undefined : (oid) => setDeleteTarget(records.find((r) => r.oid === oid) ?? null)}
+                    />
+                    {/* What is on screen, kept to one compact control (no banner) */}
+                    <Box data-testid="layer-status" sx={{ display: 'flex', alignItems: 'center', gap: 1, flexShrink: 0 }}>
+                        {!readOnly && previewParticles && <>
+                            <Chip size="small" color="warning" variant="outlined" label="Not saved yet" />
+                            <Button size="small" color="inherit" onClick={() => setPreviewAction({ kind: 'discard', nonce: Date.now() })}>Discard</Button>
+                            <Button size="small" variant="contained" color="warning" onClick={() => setPreviewAction({ kind: 'accept', nonce: Date.now() })}>Save</Button>
+                        </>}
+                        {!readOnly && !previewParticles && selectedParticlePicking && activeLocked && (
+                            <Tooltip title={`“${selectedParticlePicking.name}” is locked so it can’t be changed by accident. Click to edit.`}>
+                                <Button size="small" variant="outlined" startIcon={<LockIcon sx={{ fontSize: 14 }} />} aria-label="Edit" data-locked="true"
+                                    onClick={() => toggleLock(selectedParticlePicking.oid)} sx={{ whiteSpace: 'nowrap' }}>Edit</Button>
+                            </Tooltip>
+                        )}
+                        {!readOnly && !previewParticles && selectedParticlePicking && !activeLocked && activeAutomatic && (
+                            <Tooltip title="Editing auto picks: same tools as picking by hand. Click Done to lock them again.">
+                                <Button size="small" variant="contained" color="warning" onClick={() => toggleLock(selectedParticlePicking.oid)}>Done</Button>
+                            </Tooltip>
+                        )}
+                        {!readOnly && !previewParticles && selectedParticlePicking && !activeLocked && (
+                            saveState === 'error' ? (
+                                <Button size="small" color="error" onClick={async () => {
+                                    setSaveState('saving');
+                                    const ok = await handleSave();
+                                    setSaveState(ok === false ? 'error' : 'saved');
+                                }}>Couldn’t save · Retry</Button>
+                            ) : (
+                                <Typography variant="caption" data-save-state={saveState} sx={{ color: 'text.secondary', whiteSpace: 'nowrap' }}>
+                                    {saveState === 'saving' || saveState === 'unsaved' ? 'Saving…' : '✓ Saved'}
+                                </Typography>
+                            )
+                        )}
+                    </Box>
+                    {!readOnly && !previewParticles && (
+                        <Button variant="outlined" size="small" onClick={handleOpen} sx={{ whiteSpace: 'nowrap', flexShrink: 0 }}>+ Create new</Button>
+                    )}
+                    {!readOnly && !previewParticles && (
+                        <Button variant="contained" size="small" sx={{ whiteSpace: 'nowrap', flexShrink: 0 }} onClick={() => {
+                            setAutoPickMode(true);
+                            setPanelTab('settings');
+                            if (!settingsOpen) togglePanel('settings');
+                        }}>Auto-pick</Button>
+                    )}
+                    <Box sx={{ flex: 1 }} />
+                    {(selectedParticlePicking || previewParticles) && (
+                        <Typography variant="caption" data-testid="count-badge"
+                            title={`${(previewParticles ? previewParticles.length : particles.length).toLocaleString('en-US')} picks on this image${previewParticles ? '' : ` · ${sessionTotal != null ? sessionTotal.toLocaleString('en-US') : '…'} in session`}`} sx={{ color: 'text.secondary', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0 }}>
+                            <strong>{(previewParticles ? previewParticles.length : particles.length).toLocaleString('en-US')}</strong>{' picks on this image'}
+                            {!previewParticles && <> · <strong>{sessionTotal != null ? sessionTotal.toLocaleString('en-US') : '…'}</strong> in session</>}
+                        </Typography>
+                    )}
+                    {scaleUnknown && (
+                        <Tooltip title="These picks were saved before Magellon stored the image size, so their true positions are unknown. They can't be exported. Make a new set to export them.">
+                            <Typography variant="caption" data-testid="scale-unknown" sx={{ color: 'warning.main', whiteSpace: 'nowrap' }}>Scale unknown</Typography>
+                        </Tooltip>
+                    )}
+                    <Tooltip title={settingsOpen ? 'Hide the side panel' : 'Show settings and statistics'}>
+                        <IconButton size="small" data-testid="panel-toggle" aria-label={settingsOpen ? 'Hide panel' : 'Show panel'}
+                            onClick={() => togglePanel('settings')} sx={{ flexShrink: 0, border: 1, borderColor: 'divider', borderRadius: 1.5 }}>
+                            {settingsOpen ? <PanelCloseIcon fontSize="small" /> : <PanelOpenIcon fontSize="small" />}
+                        </IconButton>
+                    </Tooltip>
+                </Stack>
+            )}
+
             {/* Top Controls Bar */}
             <ParticleToolbar
                 selectedParticlePicking={selectedParticlePicking}
@@ -386,7 +666,7 @@ export const ParticlePickingTab: React.FC<ParticlePickingTabProps> = ({
                 onCreateNew={handleOpen}
                 onSave={handleSave}
                 onExportCoco={handleExportCoco}
-                tool={readOnly ? 'pan' : tool}
+                tool={editLocked ? 'pan' : tool}
                 onToolChange={setTool}
                 onUndo={undo}
                 onRedo={redo}
@@ -414,7 +694,46 @@ export const ParticlePickingTab: React.FC<ParticlePickingTabProps> = ({
                 isMobile={isMobile}
                 isFullscreen={isFullscreen}
                 onToggleFullscreen={toggleFullscreen}
-                readOnly={readOnly}
+                readOnly={editLocked}
+                hideRecordSelect={!isMobile}
+                pixelSize={validPixelSize}
+                classControl={(() => {
+                    const selected = selectedParticles.size;
+                    const cls = particleClasses.find((c) => c.id === activeClass);
+                    return (
+                        <Stack direction="row" spacing={0.75} sx={{ alignItems: "center" }} data-testid="class-control">
+                            <Box sx={{ width: 10, height: 10, borderRadius: '50%', border: `3px solid ${selected ? '#fbbf24' : cls?.color}` }} />
+                            <Typography variant="caption" sx={{ color: selected ? 'warning.main' : 'text.secondary', whiteSpace: 'nowrap' }}>
+                                {selected ? `Mark ${selected} selected as` : 'Class for new picks'}
+                            </Typography>
+                            <Select
+                                size="small"
+                                value={selected ? '' : activeClass}
+                                displayEmpty
+                                onChange={(e) => {
+                                    const id = String(e.target.value);
+                                    if (!id) return;
+                                    if (selected) {
+                                        handleParticlesUpdate(particles.map((p) => (selectedParticles.has(p.id || '') ? { ...p, class: id } : p)));
+                                        setSelectedParticles(new Set());
+                                        showSnackbar(`${selected} picks marked ${particleClasses.find((c) => c.id === id)?.name}`, 'success');
+                                    } else {
+                                        // Choosing a class for new picks means adding them.
+                                        setActiveClass(id);
+                                        setTool('add');
+                                    }
+                                }}
+                                inputProps={{ 'aria-label': selected ? 'Mark selected picks as' : 'Class for new picks' }}
+                                sx={{ height: 28, fontSize: '0.75rem', minWidth: 130 }}
+                            >
+                                {selected > 0 && <MenuItem value=""><em>Choose…</em></MenuItem>}
+                                {particleClasses.map((c) => (
+                                    <MenuItem key={c.id} value={c.id} sx={{ fontSize: '0.8rem' }}>{c.name}</MenuItem>
+                                ))}
+                            </Select>
+                        </Stack>
+                    );
+                })()}
             />
 
             {/* Auto-picking Progress — indeterminate: the sync endpoint
@@ -435,19 +754,7 @@ export const ParticlePickingTab: React.FC<ParticlePickingTabProps> = ({
                     display: 'flex',
                 }}
             >
-                {/* Stats Sidebar */}
-                {SHOW_STATS && !isMobile && (
-                    <ParticleStatsBar
-                        stats={stats}
-                        particleClasses={particleClasses}
-                        activeClass={activeClass}
-                        onActiveClassChange={setActiveClass}
-                        selectedCount={selectedParticles.size}
-                        onDeselectAll={deselectAll}
-                    />
-                )}
-
-                <Box sx={{ flex: 1, minWidth: 0, height: '100%' }}>
+                <Box sx={{ flex: 1, minWidth: 0, height: '100%', position: 'relative' }}>
                     <ParticleCanvas
                         imageUrl={
                             selectedImage?.name
@@ -458,7 +765,7 @@ export const ParticlePickingTab: React.FC<ParticlePickingTabProps> = ({
                         height={imageShape ? imageShape[0] : (isMobile ? 300 : 1024)}
                         particles={particles}
                         selectedParticles={selectedParticles}
-                        tool={readOnly ? 'pan' : tool}
+                        tool={editLocked || !imageShape ? 'pan' : tool}
                         particleRadius={PARTICLE_RADIUS}
                         particleOpacity={PARTICLE_OPACITY}
                         showGrid={showGrid}
@@ -466,14 +773,13 @@ export const ParticlePickingTab: React.FC<ParticlePickingTabProps> = ({
                         zoom={zoom}
                         activeClass={activeClass}
                         particleClasses={particleClasses}
-                        onParticlesUpdate={readOnly ? () => {} : handleParticlesUpdate}
+                        onParticlesUpdate={editLocked || !imageShape ? () => {} : handleParticlesUpdate}
+                        overlays={previewParticles ? [] : overlays}
+                        layerName={previewParticles ? 'Preview' : selectedParticlePicking?.name ?? undefined}
+                        pixelSize={scaleUnknown ? undefined : validPixelSize}
                         onSelectedParticlesUpdate={setSelectedParticles}
                         onShowSnackbar={showSnackbar}
-                        onImageNaturalSize={(shape) => {
-                            // Only fall back to the thumbnail's natural size
-                            // when backend hasn't supplied image_shape yet.
-                            if (!imageShape) setImageShape(shape);
-                        }}
+                        onImageNaturalSize={setNaturalShape}
                         onSam2Click={sam2Click}
                         sam2MaskPolygon={sam2MaskPolygon}
                         isSam2Loading={isSam2Loading}
@@ -565,15 +871,37 @@ export const ParticlePickingTab: React.FC<ParticlePickingTabProps> = ({
                 }}
             />
 
+            {/* Confirm before deleting a set of picks */}
+            <Dialog open={!!deleteTarget} onClose={() => !deleting && setDeleteTarget(null)}>
+                <DialogTitle>Delete “{deleteTarget?.name}”?</DialogTitle>
+                <DialogContent>
+                    <Typography variant="body2">
+                        This deletes these picks on this image for good. It can’t be undone.
+                    </Typography>
+                </DialogContent>
+                <DialogActions>
+                    <Button onClick={() => setDeleteTarget(null)} disabled={deleting}>Cancel</Button>
+                    <Button color="error" variant="contained" onClick={confirmDelete} disabled={deleting} data-testid="confirm-delete">
+                        {deleting ? 'Deleting…' : 'Delete'}
+                    </Button>
+                </DialogActions>
+            </Dialog>
+
             {/* Particle Session Dialog */}
             <ParticleSessionDialog
                 open={isParticlePickingDialogOpen}
                 onClose={handleClose}
                 ImageDto={selectedImage!}
+                existingNames={records.map((r) => r.name ?? '')}
                 onCreated={(record) => {
+                    // A set made by hand starts unlocked, with the Add tool on.
+                    layerPrefs.setLocked(record.oid, false);
+                    setAutoPickMode(false);
+                    setPanelTab('statistics');
+                    setTool('add');
                     // Picks already on the image (e.g. made before creating the
                     // record) go into the new record instead of being cleared.
-                    const carried = particles.length > 0 ? particles : [];
+                    const carried = particles.length > 0 && !selectedParticlePicking ? particles : [];
                     setSelectedParticlePicking({
                         ...record,
                         data_json: carried,
@@ -581,8 +909,8 @@ export const ParticlePickingTab: React.FC<ParticlePickingTabProps> = ({
                     } as ParticlePickingDto);
                     void onParticlePickingLoad();
                     showSnackbar(carried.length
-                        ? `Created "${record.name}" with ${carried.length} picks. Save (Ctrl+S) to keep them.`
-                        : `Created "${record.name}". Add picks, then Save (Ctrl+S).`, 'success');
+                        ? `Created “${record.name}” with ${carried.length} picks. They save automatically.`
+                        : `Created “${record.name}”. Click particles to add them; they save automatically.`, 'success');
                 }}
             />
 

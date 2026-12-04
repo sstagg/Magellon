@@ -19,6 +19,12 @@ import {
 import { HelpCircle, Settings, Cpu, Terminal } from 'lucide-react';
 import { AccountCircle, LogoutOutlined } from '@mui/icons-material';
 import ThemeSwitcher from './ThemeSwitcher.tsx';
+
+/** The test copy is served on port 18080 (Docker/test); label it clearly. */
+const IS_TEST_COPY = typeof window !== 'undefined' && window.location.port === '18080';
+if (IS_TEST_COPY && typeof document !== 'undefined' && !document.title.startsWith('[TEST]')) {
+    document.title = `[TEST] ${document.title}`;
+}
 import { useAuth } from '../../../features/auth/model/AuthContext.tsx';
 import { useNavigate } from "react-router-dom";
 import { useSidePanelStore } from '../../../shared/lib/stores/useBottomPanelStore.ts';
@@ -124,6 +130,14 @@ export const PanelHeader: React.FC<PanelHeaderProps> = ({
                     }}
                 >
                     Magellon
+                    {IS_TEST_COPY && (
+                        <Tooltip title="This is the test copy. Changes here don't affect the live site.">
+                            <Box component="span" data-testid="test-copy-badge" sx={{
+                                ml: 1.5, px: 1, py: 0.25, borderRadius: 1, fontSize: '0.75rem', fontFamily: 'inherit',
+                                bgcolor: 'warning.main', color: 'warning.contrastText', verticalAlign: 'middle', letterSpacing: 1,
+                            }}>TEST COPY</Box>
+                        </Tooltip>
+                    )}
                 </Typography>
 
                 {/* Live progress of the user's import, on every page (also on phones). */}

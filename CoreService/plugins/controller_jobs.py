@@ -178,7 +178,7 @@ def import_step_results(db, job_id: str) -> list:
     params = {"job": uuid.UUID(job_id).bytes}
     totals = db.execute(text(
         "SELECT SUM(t.frame_name IS NOT NULL AND t.frame_name <> ''),"
-        " SUM(i.pixel_size IS NOT NULL AND i.pixel_size * 1e10 <= 5)"
+        " SUM(i.pixel_size IS NOT NULL AND i.pixel_size * COALESCE(i.binning_x, 1) * 1e10 <= 5)"
         " FROM image_job_task t JOIN image i ON i.oid = t.image_id WHERE t.job_id = :job"),
         params).one()
     ok = dict(db.execute(text(

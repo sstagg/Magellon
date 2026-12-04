@@ -24,20 +24,33 @@ export function useImageParticlePickings(img_name: string, enabled: boolean) {
 
 
 
-export const createParticlePickingEntity = async (metaName: string, imageName: string) => {
+/** Creates a picking record and returns it. The server answers 201 with no
+ *  body, so when `lookupImageName` is given the new record is read back from
+ *  the image's list by its name. */
+export const createParticlePickingEntity = async (metaName: string, imageName: string, lookupImageName?: string) => {
     const response = await apiClient.post('/web/particle-pickings', null, {
         params: { meta_name: metaName, image_name_or_oid: imageName }
     });
-    return response.data;
+    if (response.data || !lookupImageName) return response.data;
+    const list: ParticlePickingDto[] = await FetchImageParticlePicking(lookupImageName);
+    const found = (list ?? []).find((r) => r.name === metaName);
+    if (!found) throw new Error(`Created “${metaName}” but could not find it on this image.`);
+    return found;
 };
 
 export function useCreateParticlePickingMutation() {
     return useMutation({
-        mutationFn: (data: { metaName: string; imageName: string }) =>
-            createParticlePickingEntity(data.metaName, data.imageName),
+        mutationFn: (data: { metaName: string; imageName: string; lookupImageName?: string }) =>
+            createParticlePickingEntity(data.metaName, data.imageName, data.lookupImageName),
     });
 }
 
+
+/** Deletes one set of picks (a picking record) for good. */
+export async function deleteParticlePicking(oid: string) {
+    const response = await apiClient.delete(`/web/particle-pickings/${oid}`);
+    return response.data as { deleted: string; name: string };
+}
 
 async function updateParticlePicking(bodyReq: ParticlePickingDto) {
     const response = await apiClient.put('/web/particle-pickings', bodyReq);
@@ -46,4 +59,10 @@ async function updateParticlePicking(bodyReq: ParticlePickingDto) {
 
 export function useUpdateParticlePicking() {
     return useMutation({ mutationFn: updateParticlePicking });
+}
+
+/** [rows, cols] of the full image: the space picks are measured in. */
+export async function fetchImageShape(imageOid: string): Promise<[number, number]> {
+    const response = await apiClient.get(`/web/image-shape/${imageOid}`);
+    return response.data.image_shape;
 }

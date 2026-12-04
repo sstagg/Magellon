@@ -590,6 +590,9 @@ class LeginonFrameTransferJobService:
                 job_dto=self.params,
                 status=1,
                 pixel_size=self._safe_value(image["pixelsize"], 'pixel_size', 0.739),
+                # Leginon's pixel size is unbinned; CTF multiplies it by this.
+                # MotionCor reads the movie, so it keeps the unbinned size.
+                binning_x=image["bining_x"] or 1,
                 acceleration_voltage=self._safe_value(image["acceleration_voltage"], 'acceleration_voltage', 300),
                 spherical_aberration=self._safe_value(
                     (image["spherical_aberration"] * 1000) if image["spherical_aberration"] is not None and image["spherical_aberration"] > 0 else None,
@@ -624,7 +627,7 @@ class LeginonFrameTransferJobService:
             self._step_totals = {
                 "png": len(tasks),
                 "fft": len(tasks),
-                "ctf": sum(1 for t in tasks if t.pixel_size and t.pixel_size * 10 ** 10 <= 5),
+                "ctf": sum(1 for t in tasks if t.pixel_size and t.pixel_size * (t.binning_x or 1) * 10 ** 10 <= 5),
                 "motioncor": sum(1 for t in tasks if t.frame_name),
             }
             self._step_start_time = datetime.now()
@@ -794,7 +797,7 @@ class LeginonFrameTransferJobService:
     def compute_ctf_task(self, abs_file_path: str, task_dto: LeginonFrameTransferTaskDto):
         try:
             # Validate CTF prerequisites
-            pixel_size = task_dto.pixel_size
+            pixel_size = task_dto.pixel_size * (task_dto.binning_x or 1) if task_dto.pixel_size else None
             spherical_aberration = task_dto.spherical_aberration
             acceleration_voltage = task_dto.acceleration_voltage
             

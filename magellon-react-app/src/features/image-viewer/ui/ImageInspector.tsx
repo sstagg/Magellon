@@ -38,7 +38,6 @@ import {
 import type ImageInfoDto from "../../../entities/image/types.ts";
 import { settings } from "../../../shared/config/settings.ts";
 import ImageViewer from "./ImageViewer.tsx";
-import { ParticleSessionDialog } from "./ParticleSessionDialog.tsx";
 import { useImageParticlePickings, useUpdateParticlePicking } from "../../../features/particle-picking/api/ParticlePickingRestService.ts";
 import type { ParticlePickingDto } from "../../../entities/particle-picking/types.ts";
 import { useFetchImageCtfInfo } from "../../../features/ctf-analysis/api/CtfRestService.ts";
@@ -84,7 +83,6 @@ export const ImageInspector: React.FC<SoloImageViewerProps> = ({ selectedImage }
     const {
         activeTab,
         selectedParticlePicking,
-        isParticlePickingDialogOpen,
         currentSession,
         scale,
         setScale,
@@ -246,6 +244,7 @@ export const ImageInspector: React.FC<SoloImageViewerProps> = ({ selectedImage }
                 oid: record.oid,
                 image_id: record.image_id,
                 data: record.temp ?? JSON.stringify(record.data_json ?? []),
+                image_shape: record.image_shape ?? undefined,
             });
             pickDrafts.delete(record.image_id);
             refetchImageParticlePickings();
@@ -572,12 +571,6 @@ export const ImageInspector: React.FC<SoloImageViewerProps> = ({ selectedImage }
                 </TabContext>
             </Card>
 
-            {/* Particle Picking Dialog */}
-            <ParticleSessionDialog
-                open={isParticlePickingDialogOpen}
-                onClose={closeParticlePickingDialog}
-                ImageDto={selectedImage}
-            />
         </Box>
     );
 };

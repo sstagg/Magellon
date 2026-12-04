@@ -13,7 +13,8 @@ interface UsePickerPreviewArgs {
     selectedBackend: string;
     isTopazBackend: boolean;
     manualTrainingParticles: Point[];
-    onPreviewParticles: (particles: Point[]) => void;
+    /** `imageShape` is [rows, cols] of the full image the picks are measured on. */
+    onPreviewParticles: (particles: Point[], imageShape?: [number, number]) => void;
     onPickerParamsChange: (params: Record<string, unknown>) => void;
     setTrainedModel: (model: TrainedModel | null) => void;
     setDrawerState: (state: DrawerState) => void;
@@ -81,7 +82,9 @@ export function usePickerPreview({
             const pts: Point[] = (data.particles || []).map((p: BackendPick, i: number) =>
                 pointFromBackendPick(p, 'preview', i, threshold, isTopazBackend)
             );
-            onPreviewParticles(pts);
+            const shape = Array.isArray(data.image_shape) && data.image_shape.length === 2
+                ? [Number(data.image_shape[0]), Number(data.image_shape[1])] as [number, number] : undefined;
+            onPreviewParticles(pts, shape);
             setDrawerState('preview');
         } catch (err) {
             setDrawerState('configure');
