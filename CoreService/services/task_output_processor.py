@@ -452,8 +452,20 @@ class TaskOutputProcessor:
                 )
             )
 
+    def _replace_old_result(self, task_result: TaskResultMessage, name: str) -> None:
+        """A re-run of CTF or MotionCor replaces the image's earlier result
+        (e.g. a CTF measured with the wrong pixel size), so pages that read
+        one result per image read the new one."""
+        failed = task_result.status is not None and task_result.status.code == STATUS_FAILED
+        if (not failed and task_result.type and task_result.type.name in ("CTF", "MotionCor")
+                and task_result.image_id):
+            self.db.query(ImageMetaData).filter(
+                ImageMetaData.image_id == task_result.image_id, ImageMetaData.name == name,
+            ).delete(synchronize_session=False)
+
     def _save_output_data(self, task_result: TaskResultMessage) -> None:
         if task_result.output_data:
+            self._replace_old_result(task_result, f"{task_result.type.name} Data")
             self.db.add(
                 ImageMetaData(
                     oid=uuid.uuid4(),
@@ -472,6 +484,7 @@ class TaskOutputProcessor:
             category_id = (
                 self._get_queue_type_category(task_type) or _DEFAULT_CATEGORY_ID
             )
+            self._replace_old_result(task_result, f"{task_result.type.name} Meta Data")
             self.db.add(
                 ImageMetaData(
                     oid=uuid.uuid4(),

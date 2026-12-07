@@ -11,9 +11,28 @@ const JOB_KEY = 'session-export-job';
 
 type Part = 'images' | 'ctf' | 'picks' | 'particles' | 'atlas';
 type PickingRun = { name: string; image_count: number; particle_count: number };
+type Step = 'motioncor' | 'ctf' | 'picks';
+type StepState = { done: number; missing: number; picker?: string | null; running_job?: string | null };
 type Preview = {
     images: number; with_ctf: number; with_picks: number; particles: number; overview: number;
-    skipped: Record<string, number>;
+    skipped: Record<string, number>; steps?: Partial<Record<Step, StepState>>;
+};
+type RunJob = {
+    job_id: string; status: string; progress: number; error?: string | null;
+    result?: {   // CTF / MotionCor runs, or a picking batch
+        task_count?: number; failed_tasks?: number; problems?: { step: string; reason: string; count: number }[];
+        total?: number; failed?: number;
+    } | null;
+};
+const runOutcome = (name: string, job: RunJob) => {
+    if (job.status === 'failed') return `${name} failed: ${job.error ?? 'unknown error'}`;
+    if (job.status === 'cancelled') return `${name} was stopped.`;
+    const r = job.result ?? {};
+    const total = r.task_count ?? r.total ?? 0;
+    const failed = r.failed_tasks ?? r.failed ?? 0;
+    if (!failed) return `${name} finished on ${count(total)} ${total === 1 ? 'image' : 'images'}.`;
+    const why = r.problems?.[0] ? ` Most common reason: ${r.problems[0].reason}` : '';
+    return `${name} finished: ${count(failed)} of ${count(total)} images failed.${why}`;
 };
 type ExportResult = {
     folder: string; images: number; in_star: number; picked_images: number; particles: number;
@@ -28,6 +47,10 @@ const PARTS: { key: Part; label: string; help: string }[] = [
     { key: 'particles', label: 'Particle stacks', help: 'One per image' },
     { key: 'atlas', label: 'Atlas', help: 'Atlas pictures of the grid' },
 ];
+// The step that makes each exported part, and its button.
+const STEP_OF: Partial<Record<Part, Step>> = { images: 'motioncor', ctf: 'ctf', picks: 'picks' };
+const STEP_NAME: Record<Step, string> = { motioncor: 'MotionCor', ctf: 'CTF', picks: 'Picking' };
+const STEP_BUTTON: Record<Step, string> = { motioncor: 'Run MotionCor', ctf: 'Run CTF', picks: 'Pick missing' };
 const CLASSES = [['1', 'Good'], ['2', 'Edge'], ['3', 'Contamination'], ['4', 'Uncertain']] as const;
 const size = (bytes: number) => bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1e6))} MB`;
 const count = (n: number) => n.toLocaleString('en-US');
@@ -69,6 +92,11 @@ export const SessionExportComponent = () => {
     const [job, setJob] = useState<Job | null>(null);
     const [starting, setStarting] = useState(false);
     const requestNo = useRef(0);
+    const [runIds, setRunIds] = useState<Partial<Record<Step, string>>>({});   // steps being run now
+    const [runJobs, setRunJobs] = useState<Partial<Record<Step, RunJob>>>({});
+    const [runNote, setRunNote] = useState<string | null>(null);
+    const [recount, setRecount] = useState(0);
+    const lastSelection = useRef<unknown>(null);
 
     useEffect(() => {
         apiClient.get('/web/sessions').then((r) => setSessions(r.data))
@@ -125,7 +153,8 @@ export const SessionExportComponent = () => {
 
     useEffect(() => {
         const mine = ++requestNo.current;
-        setPreview(null);
+        if (lastSelection.current !== selection) setPreview(null);   // a recount keeps the old numbers meanwhile
+        lastSelection.current = selection;
         if (!session || nothing) { setChecking(false); return; }
         if (loadingPicks) return;   // count once the picks are known
         setChecking(true);
@@ -136,7 +165,101 @@ export const SessionExportComponent = () => {
                 .finally(() => { if (mine === requestNo.current) setChecking(false); });
         }, 400);
         return () => clearTimeout(timer);
-    }, [selection, session, nothing, loadingPicks]);
+    }, [selection, session, nothing, loadingPicks, recount]);
+
+    // A run started earlier (or by someone else) is picked up from the counts.
+    useEffect(() => {
+        const found: Partial<Record<Step, string>> = {};
+        for (const [step, state] of Object.entries(preview?.steps ?? {}) as [Step, StepState][]) {
+            if (state.running_job) found[step] = state.running_job;
+        }
+        if (Object.keys(found).length) setRunIds((ids) => ({ ...found, ...ids }));
+    }, [preview]);
+
+    useEffect(() => { setRunIds({}); setRunJobs({}); setRunNote(null); }, [session]);
+
+    const runKey = Object.entries(runIds).map(([k, v]) => `${k}:${v}`).sort().join(',');
+    useEffect(() => {
+        const ids = Object.entries(runIds) as [Step, string][];
+        if (!ids.length) return;
+        let live = true;
+        let timer: ReturnType<typeof setTimeout>;
+        const poll = async () => {
+            for (const [step, id] of ids) {
+                try {
+                    const { data } = await apiClient.get<RunJob>(`/export/session/process/${id}`);
+                    if (!live) return;
+                    setRunJobs((jobs) => ({ ...jobs, [step]: data }));
+                    if (data.status !== 'queued' && data.status !== 'running') {
+                        setRunIds((now) => { const next = { ...now }; delete next[step]; return next; });
+                        setRunNote(runOutcome(STEP_NAME[step], data));
+                        setRecount((n) => n + 1);
+                    }
+                } catch (e) {
+                    if (!live) return;
+                    if ((e as { response?: { status?: number } }).response?.status) {
+                        setRunIds((now) => { const next = { ...now }; delete next[step]; return next; });
+                    }
+                }
+            }
+            if (live) timer = setTimeout(poll, 3000);
+        };
+        poll();
+        return () => { live = false; clearTimeout(timer); };
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [runKey]);
+
+    const runStep = async (step: Step) => {
+        setRunNote(null);
+        try {
+            const { data } = await apiClient.post<RunJob>('/export/session/process', { ...selection, step });
+            setRunJobs((jobs) => ({ ...jobs, [step]: data }));
+            setRunIds((ids) => ({ ...ids, [step]: data.job_id }));
+        } catch (e) {
+            setError(apiErrorMessage(e, `${STEP_NAME[step]} could not start`));
+        }
+    };
+    const stopStep = (step: Step) => {
+        const id = runIds[step];
+        if (id) apiClient.post(`/export/session/process/${id}/stop`)
+            .catch((e) => setError(apiErrorMessage(e, `Could not stop ${STEP_NAME[step]}`)));
+    };
+    const processing = Object.keys(runIds).length > 0;
+
+    const StepLine = ({ part }: { part: Part }) => {
+        const step = STEP_OF[part];
+        const state = step && parts[part] ? preview?.steps?.[step] : undefined;
+        if (!step || !state) return null;
+        if (runIds[step]) {
+            const progress = runJobs[step]?.progress ?? 0;
+            return (
+                <Box sx={{ pl: 4, pr: 2, mb: 1 }} data-testid={`step-${step}`}>
+                    <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
+                        <Typography variant="body2">Running {STEP_NAME[step]} on {count(state.missing)} {state.missing === 1 ? 'image' : 'images'}… {progress}%</Typography>
+                        <Button size="small" color="error" onClick={() => stopStep(step)}>Stop</Button>
+                    </Stack>
+                    <LinearProgress variant="determinate" value={progress} sx={{ mt: 0.5 }} />
+                </Box>
+            );
+        }
+        if (!state.missing) {
+            return <Typography variant="body2" color="success.main" sx={{ pl: 4, mb: 1 }} data-testid={`step-${step}`}>
+                {count(state.done)} done, none missing</Typography>;
+        }
+        const noPicker = step === 'picks' && !state.picker;
+        return (
+            <Box sx={{ pl: 4, pr: 2, mb: 1 }} data-testid={`step-${step}`}>
+                <Stack direction="row" spacing={1} sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
+                    <Typography variant="body2" color="warning.main">
+                        {count(state.done)} done · {count(state.missing)} missing</Typography>
+                    {!noPicker && <Button size="small" variant="outlined" onClick={() => runStep(step)}>{STEP_BUTTON[step]}</Button>}
+                </Stack>
+                {step === 'picks' && <Typography variant="caption" color="text.secondary" component="div">
+                    {noPicker ? 'These picks have no saved picker settings (hand picks?). Pick the missing images on the picking page.'
+                        : `With the settings of this run: ${state.picker}`}</Typography>}
+            </Box>
+        );
+    };
 
     useEffect(() => {
         if (!jobId) return;
@@ -198,14 +321,19 @@ export const SessionExportComponent = () => {
                         const none = (p.key === 'picks' || p.key === 'particles') && noPicks;
                         const why = loadingPicks ? 'Checking for picks…' : 'No picks in this session';
                         return (
-                            <FormControlLabel key={p.key} disabled={none}
-                                control={<Checkbox checked={parts[p.key] && !none} slotProps={{ input: { 'aria-label': p.label } }}
-                                    onChange={(e) => toggle(p.key, e.target.checked)} />}
-                                label={<span>{p.label} <Typography component="span" variant="body2" color="text.secondary">
-                                    {none ? why : p.help}</Typography></span>} />
+                            <Box key={p.key}>
+                                <FormControlLabel disabled={none}
+                                    control={<Checkbox checked={parts[p.key] && !none} slotProps={{ input: { 'aria-label': p.label } }}
+                                        onChange={(e) => toggle(p.key, e.target.checked)} />}
+                                    label={<span>{p.label} <Typography component="span" variant="body2" color="text.secondary">
+                                        {none ? why : p.help}</Typography></span>} />
+                                {!none && <StepLine part={p.key} />}
+                            </Box>
                         );
                     })}
                 </Box>
+                {runNote && <Alert severity={/failed|stopped/.test(runNote) ? 'warning' : 'success'} sx={{ mt: 1 }}
+                    onClose={() => setRunNote(null)}>{runNote}</Alert>}
             </Box>
 
             {needPicks && (session ? runs.length > 0 : false) && (
@@ -264,10 +392,12 @@ export const SessionExportComponent = () => {
                 <TextField label="Export name" value={name} onChange={(e) => setName(e.target.value)} size="small" sx={{ flex: 1 }}
                     helperText="Letters, numbers, dots, dashes and underscores" />
                 <Button variant="contained" onClick={start} sx={{ height: 40 }}
-                    disabled={running || starting || checking || !preview || empty || !name.trim() || badClasses || (needPicks && !run) || (wantStacks && (!validBox || !preview.particles))}>
+                    disabled={running || processing || starting || checking || !preview || empty || !name.trim() || badClasses || (needPicks && !run) || (wantStacks && (!validBox || !preview.particles))}>
                     Export
                 </Button>
             </Stack>
+            {processing && <Typography variant="body2" color="text.secondary" sx={{ mt: -2 }}>
+                Export is available when {(Object.keys(runIds) as Step[]).map((k) => STEP_NAME[k]).join(' and ')} {Object.keys(runIds).length === 1 ? 'has' : 'have'} finished.</Typography>}
             {error && <Alert severity="error">{error}</Alert>}
 
             {running && (

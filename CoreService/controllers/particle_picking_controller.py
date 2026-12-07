@@ -1216,6 +1216,7 @@ async def template_pick_batch(
             "num_images": len(req.images),
             "ipp_name": req.ipp_name,
             "picker_params": req.picker_params,
+            "backend": req.backend,          # so the run can be repeated
             "image_ids": [e.oid for e in req.images],
         },
         # No per-image task rows: the batch runs the images itself and keeps

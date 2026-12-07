@@ -1,9 +1,11 @@
 """Export part of a session as a folder of links and star files."""
 import logging
 import os
+from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
 from core.sqlalchemy_row_level_security import check_session_access
@@ -11,6 +13,7 @@ from database import get_db, session_local
 from dependencies.auth import get_current_user_id
 from models.sqlalchemy_models import ImageJob, Msession
 from services.job_manager import job_manager
+from services import session_processing
 from services.session_export import (
     ExportCancelled, ExportSelection, build_plan, export_root, host_path, run_export,
 )
@@ -24,11 +27,15 @@ class ExportStart(ExportSelection):
     name: str
 
 
-def _session(db: Session, name: str, user_id: UUID) -> Msession:
+class ProcessMissing(ExportSelection):
+    step: Literal["motioncor", "ctf", "picks"]
+
+
+def _session(db: Session, name: str, user_id: UUID, action: str = "read") -> Msession:
     session = db.query(Msession).filter(Msession.name == name, Msession.GCRecord.is_(None)).first()
     if not session:
         raise HTTPException(404, "Session not found")
-    if not check_session_access(user_id, session.oid, action="read"):
+    if not check_session_access(user_id, session.oid, action=action):
         raise HTTPException(403, "Access denied to this session")
     return session
 
@@ -43,7 +50,69 @@ def _validate(sel: ExportSelection) -> None:
 @session_export_router.post("/session/preview")
 def preview(sel: ExportSelection, db: Session = Depends(get_db), user_id: UUID = Depends(get_current_user_id)):
     """What this selection would export, without writing anything."""
-    return build_plan(db, _session(db, sel.session_name, user_id), sel).summary()
+    session = _session(db, sel.session_name, user_id)
+    summary = build_plan(db, session, sel).summary()
+    picks = summary["steps"].get("picks")
+    if picks and picks["missing"]:
+        picker = session_processing.picker_of_run(db, session.name, sel.picking_run_name)
+        picks["picker"] = session_processing.describe_picker(picker) if picker else None
+    for step, kind in session_processing.JOB_KINDS.items():
+        if step in summary["steps"]:
+            summary["steps"][step]["running_job"] = session_processing.active_job(db, session, kind)
+    return summary
+
+
+@session_export_router.post("/session/process")
+async def process_missing(request: ProcessMissing, background: BackgroundTasks, db: Session = Depends(get_db),
+                          user_id: UUID = Depends(get_current_user_id)):
+    """Run MotionCor, CTF or picking on the images of this selection that lack it."""
+    session = _session(db, request.session_name, user_id, action="write")
+    sel = ExportSelection(**request.model_dump(exclude={"step"}))
+    if request.step == "ctf":
+        sel.ctf = True
+    if request.step == "picks" and not sel.picking_run_name:
+        raise HTTPException(422, "Choose which picks to complete")
+    if request.step != "picks":
+        sel.max_resolution = None      # the limit needs CTF: run on all of them
+    plan = await run_in_threadpool(build_plan, db, session, sel)
+    missing = plan.missing.get(request.step) or []
+    try:
+        if request.step == "picks":
+            return session_processing.start_picks(db, session, sel.picking_run_name, missing, user_id)
+        job, new = session_processing.start_step(db, session, request.step, missing, str(user_id))
+    except session_processing.CannotRun as exc:
+        raise HTTPException(422, str(exc))
+    if new:
+        background.add_task(session_processing.send, job["job_id"], session.name, request.step)
+    return job
+
+
+_PROCESS_KINDS = (*session_processing.JOB_KINDS.values(), "particle-picking/template-picker")
+
+
+def _process_job(db: Session, job_id: UUID, user_id: UUID, action: str) -> ImageJob:
+    job = db.query(ImageJob).filter(ImageJob.oid == job_id, ImageJob.plugin_id.in_(_PROCESS_KINDS)).first()
+    if not job or not job.msession_id:
+        raise HTTPException(404, "Run not found")
+    if not check_session_access(user_id, UUID(str(job.msession_id)), action=action):
+        raise HTTPException(403, "Access denied")
+    return job
+
+
+@session_export_router.get("/session/process/{job_id}")
+def process_status(job_id: UUID, db: Session = Depends(get_db), user_id: UUID = Depends(get_current_user_id)):
+    _process_job(db, job_id, user_id, "read")
+    return job_manager.get_job(str(job_id))
+
+
+@session_export_router.post("/session/process/{job_id}/stop")
+def process_stop(job_id: UUID, db: Session = Depends(get_db), user_id: UUID = Depends(get_current_user_id)):
+    """Stop sending images, and stop waiting for the ones already sent
+    (their results are still saved when they come). Also clears a run whose
+    results were lost, e.g. after a restart."""
+    _process_job(db, job_id, user_id, "write")
+    job_manager.request_cancel(str(job_id))
+    return job_manager.cancel_job(str(job_id), reason="Stopped")
 
 
 @session_export_router.post("/session/start")

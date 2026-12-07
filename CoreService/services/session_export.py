@@ -32,9 +32,10 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.orm import Session
 
 from config import MAGELLON_HOME_DIR
-from models.sqlalchemy_models import Image, ImageMetaData, Msession
+from models.sqlalchemy_models import Image, ImageJobTask, ImageMetaData, Msession
 
 PICKING_TYPE = 5
+CTF_MAX_PIXEL = 5.0      # Å: imports send coarser images to CTF no more
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
 
 
@@ -91,6 +92,9 @@ class ExportPlan:
     images: List[ExportImage]
     overview: List[Tuple[str, str]]      # (link name, file)
     skipped: Dict[str, int]
+    # Images a step hasn't produced a usable result for yet: step -> image oids
+    missing: Dict[str, List[Any]] = field(default_factory=dict)
+    done: Dict[str, int] = field(default_factory=dict)
 
     def summary(self) -> Dict[str, Any]:
         return {
@@ -100,6 +104,8 @@ class ExportPlan:
             "particles": sum(len(i.picks) for i in self.images),
             "overview": len(self.overview),
             "skipped": self.skipped,
+            "steps": {step: {"done": self.done.get(step, 0), "missing": len(ids)}
+                      for step, ids in self.missing.items()},
         }
 
 
@@ -213,26 +219,48 @@ def build_plan(db: Session, session: Msession, sel: ExportSelection) -> ExportPl
 
     if not (sel.images or sel.wants_ctf or sel.wants_picks):
         rows = []   # atlas only: don't count or report images
+    # Images that have a movie: the ones MotionCor should have corrected.
+    movies = {r[0] for r in (db.query(ImageJobTask.image_id)
+                             .join(Image, Image.oid == ImageJobTask.image_id)
+                             .filter(Image.session_id == session.oid, ImageJobTask.frame_name.isnot(None))
+                             .distinct())} if rows else set()
+    missing: Dict[str, List[Any]] = {"motioncor": []}
+    if sel.wants_ctf:
+        missing["ctf"] = []
+    if sel.wants_picks and sel.picking_run_name:
+        missing["picks"] = []
+    done = {step: 0 for step in missing}
     for row in rows:
-        if row.name not in corrected:
-            continue
         if sel.magnification and row.magnification != sel.magnification:
             continue
         mrc = os.path.join(fao, row.name, f"{row.name}_DW.mrc")
-        if not os.path.exists(mrc):
-            skip("No dose-weighted image")
+        if row.name not in corrected or not os.path.exists(mrc):
+            if row.oid in movies:
+                missing["motioncor"].append(row.oid)
+                skip("No dose-weighted image")
             continue
+        done["motioncor"] += 1
         value = ctf.get(row.oid)
         pixel = raw_pixel_size(row)
         # A CTF fitted with the wrong pixel size has the wrong defocus.
         if value and (not pixel or not _close(float(value.get("apix") or 0), pixel)):
             skip("CTF left out: measured with the wrong pixel size")
             value = None
+        if "ctf" in missing:
+            if value:
+                done["ctf"] += 1
+            elif pixel and pixel <= CTF_MAX_PIXEL:
+                missing["ctf"].append(row.oid)
         if sel.max_resolution:
             res = (value or {}).get("resolution_50_percent")
             if not res or float(res) > sel.max_resolution:
                 skip("CTF resolution worse than the limit, or unknown")
                 continue
+        if "picks" in missing:          # only the images being exported
+            if row.oid in picks:
+                done["picks"] += 1
+            else:
+                missing["picks"].append(row.oid)
         kv = float(row.acceleration_voltage or 300)
         item = ExportImage(name=row.name, mrc=mrc, expected_pixel=pixel,
                            voltage=kv / 1000 if kv > 1000 else kv,
@@ -251,7 +279,7 @@ def build_plan(db: Session, session: Msession, sel: ExportSelection) -> ExportPl
         atlases = os.path.join(home, "atlases")
         if os.path.isdir(atlases):
             overview += [(f, os.path.join(atlases, f)) for f in sorted(os.listdir(atlases))]
-    return ExportPlan(images, overview, skipped)
+    return ExportPlan(images, overview, skipped, missing, done)
 
 
 def _link(source: str, target: str) -> None:
