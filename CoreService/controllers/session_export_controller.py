@@ -34,7 +34,7 @@ def _session(db: Session, name: str, user_id: UUID) -> Msession:
 
 
 def _validate(sel: ExportSelection) -> None:
-    if not (sel.images or sel.ctf or sel.picks or sel.particles or sel.motioncorr or sel.atlas):
+    if not (sel.images or sel.ctf or sel.picks or sel.particles or sel.atlas):
         raise HTTPException(422, "Choose at least one thing to export")
     if sel.wants_picks and not sel.picking_run_name:
         raise HTTPException(422, "Choose which picks to export")

@@ -9,7 +9,7 @@ import { apiErrorMessage } from '../../../shared/api/apiError.ts';
 const apiClient = getAxiosClient(settings.ConfigData.SERVER_API_URL);
 const JOB_KEY = 'session-export-job';
 
-type Part = 'images' | 'ctf' | 'picks' | 'particles' | 'motioncorr' | 'atlas';
+type Part = 'images' | 'ctf' | 'picks' | 'particles' | 'atlas';
 type PickingRun = { name: string; image_count: number; particle_count: number };
 type Preview = {
     images: number; with_ctf: number; with_picks: number; particles: number; overview: number;
@@ -17,7 +17,7 @@ type Preview = {
 };
 type ExportResult = {
     folder: string; images: number; in_star: number; picked_images: number; particles: number;
-    skipped: Record<string, number>; stacked: number;
+    skipped: Record<string, number>; stacked: number; overview: number;
 };
 type Job = { job_id: string; status: string; progress: number; error?: string | null; result?: ExportResult | null };
 
@@ -26,8 +26,7 @@ const PARTS: { key: Part; label: string; help: string }[] = [
     { key: 'ctf', label: 'CTF', help: 'Values, images and plots' },
     { key: 'picks', label: 'Particle picks', help: 'Positions, one file per image' },
     { key: 'particles', label: 'Particle stacks', help: 'One per image' },
-    { key: 'motioncorr', label: 'Motion correction', help: 'Logs and shifts' },
-    { key: 'atlas', label: 'Atlas', help: 'Atlas, square and hole images' },
+    { key: 'atlas', label: 'Atlas', help: 'Atlas pictures of the grid' },
 ];
 const CLASSES = [['1', 'Good'], ['2', 'Edge'], ['3', 'Contamination'], ['4', 'Uncertain']] as const;
 const size = (bytes: number) => bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1e6))} MB`;
@@ -53,8 +52,9 @@ export const SessionExportComponent = () => {
     const [sessions, setSessions] = useState<{ name: string }[]>([]);
     const [session, setSession] = useState('');
     const [parts, setParts] = useState<Record<Part, boolean>>(
-        { images: true, ctf: true, picks: false, particles: false, motioncorr: false, atlas: false });
+        { images: true, ctf: true, picks: false, particles: false, atlas: false });
     const [runs, setRuns] = useState<PickingRun[]>([]);
+    const [runsFor, setRunsFor] = useState('');   // the session `runs` belongs to
     const [run, setRun] = useState('');
     const [classes, setClasses] = useState<string[]>(['1']);
     const [resolution, setResolution] = useState('');
@@ -88,13 +88,15 @@ export const SessionExportComponent = () => {
                 if (!current) return;
                 const usable = r.data.filter((x) => x.particle_count > 0);
                 setRuns(usable);
+                setRunsFor(session);
                 setRun([...usable].sort((a, b) => b.image_count - a.image_count)[0]?.name ?? '');
             })
-            .catch((e) => { if (current) setError(apiErrorMessage(e, 'Could not load the particle picks')); });
+            .catch((e) => { if (current) { setRunsFor(session); setError(apiErrorMessage(e, 'Could not load the particle picks')); } });
         return () => { current = false; };
     }, [session]);
 
-    const noPicks = !!session && runs.length === 0;
+    const loadingPicks = !!session && runsFor !== session;
+    const noPicks = !!session && (loadingPicks || runs.length === 0);
     const wantStacks = parts.particles && !noPicks;
     const needCtf = parts.ctf || wantStacks;
     const needPicks = (parts.picks || wantStacks) && !noPicks;
@@ -111,11 +113,21 @@ export const SessionExportComponent = () => {
         magnification: Number(magnification) > 0 ? Math.round(Number(magnification)) : null,
     }), [session, parts, needCtf, needPicks, box, validBox, invert, run, classes, resolution, magnification]);
     const nothing = !Object.values(parts).some(Boolean);
+    // CTF values and picks belong to the images; stacks are cut from picks with CTF.
+    const toggle = (key: Part, on: boolean) => {
+        const next = { ...parts, [key]: on };
+        if (on && (key === 'ctf' || key === 'picks')) next.images = true;
+        if (on && key === 'particles') Object.assign(next, { images: true, ctf: true, picks: true });
+        if (!on && key === 'images') Object.assign(next, { ctf: false, picks: false, particles: false });
+        if (!on && (key === 'ctf' || key === 'picks')) next.particles = false;
+        setParts(next);
+    };
 
     useEffect(() => {
         const mine = ++requestNo.current;
         setPreview(null);
         if (!session || nothing) { setChecking(false); return; }
+        if (loadingPicks) return;   // count once the picks are known
         setChecking(true);
         const timer = setTimeout(() => {
             apiClient.post<Preview>('/export/session/preview', selection)
@@ -124,7 +136,7 @@ export const SessionExportComponent = () => {
                 .finally(() => { if (mine === requestNo.current) setChecking(false); });
         }, 400);
         return () => clearTimeout(timer);
-    }, [selection, session, nothing]);
+    }, [selection, session, nothing, loadingPicks]);
 
     useEffect(() => {
         if (!jobId) return;
@@ -172,7 +184,10 @@ export const SessionExportComponent = () => {
 
     return (
         <Stack spacing={3} sx={{ maxWidth: 820 }}>
-            <TextField select label="Session" value={session} onChange={(e) => setSession(e.target.value)} size="small">
+            <TextField select label="Session" value={session} onChange={(e) => {
+                setSession(e.target.value);
+                if (job && job.status !== 'queued' && job.status !== 'running') { setJob(null); setJobId(null); }   // an old result
+            }} size="small">
                 {sessions.map((s) => <MenuItem key={s.name} value={s.name}>{s.name}</MenuItem>)}
             </TextField>
 
@@ -180,14 +195,14 @@ export const SessionExportComponent = () => {
                 <Typography variant="subtitle1" sx={{ fontWeight: 600 }}>What to export</Typography>
                 <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: '1fr 1fr' } }}>
                     {PARTS.map((p) => {
-                        const needed = (p.key === 'images' && (needCtf || needPicks)) || ((p.key === 'ctf' || p.key === 'picks') && wantStacks);
                         const none = (p.key === 'picks' || p.key === 'particles') && noPicks;
+                        const why = loadingPicks ? 'Checking for picks…' : 'No picks in this session';
                         return (
-                            <FormControlLabel key={p.key} disabled={needed || none}
-                                control={<Checkbox checked={(parts[p.key] && !none) || needed} slotProps={{ input: { 'aria-label': p.label } }}
-                                    onChange={(e) => setParts({ ...parts, [p.key]: e.target.checked })} />}
+                            <FormControlLabel key={p.key} disabled={none}
+                                control={<Checkbox checked={parts[p.key] && !none} slotProps={{ input: { 'aria-label': p.label } }}
+                                    onChange={(e) => toggle(p.key, e.target.checked)} />}
                                 label={<span>{p.label} <Typography component="span" variant="body2" color="text.secondary">
-                                    {none ? 'No picks in this session' : p.help}</Typography></span>} />
+                                    {none ? why : p.help}</Typography></span>} />
                         );
                     })}
                 </Box>
@@ -232,10 +247,10 @@ export const SessionExportComponent = () => {
                 <Alert severity={empty ? 'warning' : 'info'} data-testid="export-preview">
                     {empty ? 'Nothing matches this selection.' : (
                         <>
-                            <strong>{count(preview.images)}</strong> images
+                            {selection.images && <><strong>{count(preview.images)}</strong> images</>}
                             {needCtf && <> · <strong>{count(preview.with_ctf)}</strong> with CTF</>}
                             {needPicks && <> · <strong>{count(preview.particles)}</strong> particles on <strong>{count(preview.with_picks)}</strong> images</>}
-                            {parts.atlas && <> · <strong>{count(preview.overview)}</strong> atlas, square and hole images</>}
+                            {parts.atlas && <>{selection.images && ' · '}<strong>{count(preview.overview)}</strong> atlas {preview.overview === 1 ? 'picture' : 'pictures'}</>}
                         </>
                     )}
                     {wantStacks && validBox && preview.particles > 0 && (
@@ -266,7 +281,12 @@ export const SessionExportComponent = () => {
             )}
             {job?.status === 'completed' && job.result && (
                 <Alert severity="success" data-testid="export-done">
-                    Exported {count(job.result.images)} images{job.result.particles > 0 && <> and {count(job.result.particles)} picks</>}{job.result.stacked > 0 && <>, with {count(job.result.stacked)} particles cut out,</>} to:
+                    Exported {[
+                        job.result.images > 0 && `${count(job.result.images)} images`,
+                        job.result.particles > 0 && `${count(job.result.particles)} picks`,
+                        job.result.stacked > 0 && `${count(job.result.stacked)} particles cut out`,
+                        job.result.overview > 0 && `${count(job.result.overview)} atlas ${job.result.overview === 1 ? 'picture' : 'pictures'}`,
+                    ].filter(Boolean).join(', ') || 'nothing'} to:
                     <Box component="code" sx={{ display: 'block', mt: 0.5, wordBreak: 'break-all' }}>{job.result.folder}</Box>
                     <LeftOut skipped={job.result.skipped} />
                 </Alert>

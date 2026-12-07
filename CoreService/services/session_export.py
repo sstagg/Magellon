@@ -7,8 +7,8 @@ Layout (only the parts the user ticked are made):
         CTF/         CTF images, plots and logs (links)
         Picks/       one .star per image
         Particles/   one .mrcs stack of cut-out particles per image
-        MotionCorr/  motion correction logs and shifts (links)
-        Atlas/       atlas, square and hole images (links)
+        MotionCorr/  motion correction logs and shifts (links), with Images/
+        Atlas/       the session's atlas pictures (links)
         micrographs_ctf.star (or micrographs.star without CTF), picks.star,
         particles.star, README.txt
 
@@ -36,7 +36,6 @@ from models.sqlalchemy_models import Image, ImageMetaData, Msession
 
 PICKING_TYPE = 5
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
-_OVERVIEW = re.compile(r"(gr|sq|hl)(_v\d+)?$")
 
 
 class ExportSelection(BaseModel):
@@ -49,7 +48,6 @@ class ExportSelection(BaseModel):
     particles: bool = False              # needs picks and CTF
     box_size: int = Field(default=256, ge=32, le=1024)   # pixels of the corrected image
     invert: bool = True                  # RELION and cryoSPARC expect light particles
-    motioncorr: bool = False
     atlas: bool = False
     picking_run_name: Optional[str] = None
     particle_classes: List[str] = Field(default_factory=lambda: ["1"])
@@ -213,12 +211,9 @@ def build_plan(db: Session, session: Msession, sel: ExportSelection) -> ExportPl
     images: List[ExportImage] = []
     overview: List[Tuple[str, str]] = []
 
+    if not (sel.images or sel.wants_ctf or sel.wants_picks):
+        rows = []   # atlas only: don't count or report images
     for row in rows:
-        if sel.atlas and row.name and _OVERVIEW.search(row.name):
-            if row.path and os.path.exists(row.path):
-                overview.append((os.path.basename(row.path), row.path))
-            else:
-                skip("Square or hole image file not found")
         if row.name not in corrected:
             continue
         if sel.magnification and row.magnification != sel.magnification:
@@ -340,7 +335,7 @@ def _fill(plan: ExportPlan, session_name: str, sel: ExportSelection, root: str,
             for end, new in _CTF_FILES:
                 if im.ctf and os.path.exists(src + end):
                     _link(src + end, os.path.join(folder("CTF"), im.name + new))
-        if sel.motioncorr:
+        if need_images:   # logs and shifts belong to the image
             directory = os.path.dirname(im.mrc)
             for f in sorted(os.listdir(directory)):
                 if not f.endswith(".mrc"):
@@ -499,7 +494,7 @@ def _readme(session_name: str, sel: ExportSelection, r: Dict[str, Any], root: st
              "Picks": "particle positions, in pixels of the images in Images/",
              "Particles": "one stack per image, same name as the image",
              "MotionCorr": "motion correction logs and shifts (links)",
-             "Atlas": "atlas, square and hole images (links)"}
+             "Atlas": "atlas pictures of the grid (links)"}
     lines = [f"Magellon export of session {session_name}",
              f"Made {datetime.utcnow():%Y-%m-%d %H:%M} UTC", "", "Folders"]
     lines += [f"  {k + '/':<13}{v}" for k, v in about.items() if os.path.isdir(os.path.join(root, k))]
