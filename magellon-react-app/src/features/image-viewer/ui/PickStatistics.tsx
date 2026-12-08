@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Alert, Box, Button, CircularProgress, Stack, Typography, alpha, useTheme } from '@mui/material';
-import { Download as DownloadIcon, Refresh as RefreshIcon } from '@mui/icons-material';
+import { Box, Button, Stack, Typography, alpha, useTheme } from '@mui/material';
+import { Download as DownloadIcon } from '@mui/icons-material';
 import getAxiosClient from '../../../shared/api/AxiosClient.ts';
 import { settings } from '../../../shared/config/settings.ts';
 
@@ -53,27 +53,25 @@ export function useSessionRuns(sessionName: string, refreshKey: number) {
 }
 
 interface PickStatisticsProps {
-    sessionName: string;
+    imageName: string;
     imageRows: ImageSetRow[];
-    session: ReturnType<typeof useSessionRuns>;
 }
 
-/** Pick counts for this image (each set, by class) and for the whole session. */
-export const PickStatistics: React.FC<PickStatisticsProps> = ({ sessionName, imageRows, session }) => {
+/** Pick counts for this image: each set of picks, by class. */
+export const PickStatistics: React.FC<PickStatisticsProps> = ({ imageName, imageRows }) => {
     const theme = useTheme();
-    const { runs, loading, error, load } = session;
 
     const exportCsv = () => {
-        const lines = [['picks', 'total', 'images', 'per_image', 'good', 'edge', 'contamination', 'uncertain'].join(',')];
-        for (const r of runs ?? []) {
-            const c = r.class_counts || {};
-            lines.push([`"${r.name.replace(/"/g, '""')}"`, r.particle_count, r.image_count,
-                (r.particle_count / Math.max(1, r.image_count)).toFixed(1), c['1'] ?? 0, c['2'] ?? 0, c['3'] ?? 0, c['4'] ?? 0].join(','));
+        const lines = [['picks', 'total', 'good', 'edge', 'contamination', 'uncertain'].join(',')];
+        for (const r of imageRows) {
+            const c = r.classes;
+            lines.push([`"${r.name.replace(/"/g, '""')}"`, r.total,
+                ...CLASS_IDS.map((id) => (c ? (c[id] ?? 0) : ''))].join(','));
         }
         const url = URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/csv' }));
         const a = document.createElement('a');
         a.href = url;
-        a.download = `${sessionName}_pick_statistics.csv`;
+        a.download = `${imageName || 'image'}_pick_statistics.csv`;
         a.click();
         URL.revokeObjectURL(url);
     };
@@ -87,8 +85,6 @@ export const PickStatistics: React.FC<PickStatisticsProps> = ({ sessionName, ima
         backgroundColor: on ? alpha(theme.palette.primary.main, 0.14) : 'transparent',
     });
     const imageCols = '1.7fr .7fr .6fr .6fr .6fr .6fr';
-    const sessionCols = '1.7fr .9fr .7fr .7fr';
-    const activeName = imageRows.find((r) => r.active)?.name;
 
     return (
         <Stack spacing={1.25} data-testid="pick-statistics">
@@ -108,36 +104,10 @@ export const PickStatistics: React.FC<PickStatisticsProps> = ({ sessionName, ima
                     </Box>
                 ))}
             </Box>
-
-            <Stack direction="row" sx={{ alignItems: "center", justifyContent: "space-between" }}>
-                <Typography variant="overline" sx={{ color: 'text.secondary', lineHeight: 1.4 }}>Whole session</Typography>
-                <Button size="small" onClick={load} startIcon={loading ? <CircularProgress size={12} /> : <RefreshIcon fontSize="small" />} disabled={loading}>
-                    Refresh
-                </Button>
-            </Stack>
-            {error && <Alert severity="warning" sx={{ py: 0 }}>{error}</Alert>}
-            <Box sx={box}>
-                <Box sx={{ ...grid(sessionCols), py: 0.75 }}>
-                    <Typography sx={{ ...head, textAlign: 'left' }}>PICKS</Typography>
-                    <Typography sx={head}>TOTAL</Typography>
-                    <Typography sx={head}>IMAGES</Typography>
-                    <Typography sx={head}>PER IMAGE</Typography>
-                </Box>
-                {runs === null && !error && <Typography variant="caption" sx={{ color: 'text.secondary', display: 'block', py: 1 }}>Loading…</Typography>}
-                {runs?.length === 0 && <Typography variant="caption" sx={{ color: 'text.secondary', display: 'block', py: 1 }}>No picks in this session yet.</Typography>}
-                {runs?.map((r) => (
-                    <Box key={r.name} sx={{ ...grid(sessionCols), ...activeRow(r.name === activeName) }} data-session-row={r.name}>
-                        <Typography noWrap title={r.name} sx={{ fontSize: '0.78rem', fontWeight: r.name === activeName ? 600 : 400 }}>{r.name}</Typography>
-                        <Typography sx={{ ...cell, fontWeight: 600 }}>{fmt(r.particle_count)}</Typography>
-                        <Typography sx={cell}>{fmt(r.image_count)}</Typography>
-                        <Typography sx={cell}>{(r.particle_count / Math.max(1, r.image_count)).toFixed(1)}</Typography>
-                    </Box>
-                ))}
-            </Box>
             <Typography variant="caption" sx={{ color: 'text.secondary' }}>
-                Picks with the same name on different images count as one set (e.g. a batch run).
+                — means auto picks, which aren't sorted into classes.
             </Typography>
-            <Button variant="outlined" size="small" startIcon={<DownloadIcon />} onClick={exportCsv} disabled={!runs?.length}>
+            <Button variant="outlined" size="small" startIcon={<DownloadIcon />} onClick={exportCsv} disabled={!imageRows.length}>
                 Export statistics (CSV)
             </Button>
         </Stack>

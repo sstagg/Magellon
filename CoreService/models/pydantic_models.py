@@ -13,7 +13,7 @@ class SlackMessage(BaseModel):
 
 class AtlasDto(BaseModel):
     oid: uuid.UUID = Field(None, description='Atlas UUID')
-    name: str = Field(None, min_length=2, max_length=30, description='Atlas Name')
+    name: str = Field(None, min_length=2, max_length=100, description='Atlas Name')  # the atlas.name column is varchar(100)
     meta: str = Field(None, description='Atlas Meta')
 
     # model_config = ConfigDict(from_attributes=True)

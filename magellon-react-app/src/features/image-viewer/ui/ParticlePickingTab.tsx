@@ -483,7 +483,7 @@ export const ParticlePickingTab: React.FC<ParticlePickingTabProps> = ({
             </Box>
             {panelTab === 'statistics' && (
                 <Box sx={{ flex: 1, minHeight: 0, overflow: 'auto' }}>
-                <PickStatistics sessionName={sessionName} imageRows={imageRows} session={sessionRuns} />
+                <PickStatistics imageName={selectedImage?.name ?? ''} imageRows={imageRows} />
                 </Box>
             )}
             {panelTab === 'settings' && !settingsEnabled && (

@@ -632,13 +632,30 @@ class LeginonFrameTransferJobService:
             }
             self._step_start_time = datetime.now()
             self._emit_step_progress(force=True)
-            # Iterate over each task in the task list and run it synchronously
+            # The atlas is made of the grid images' pictures: make those first,
+            # then the atlas, so it shows while the rest is imported.
+            def make_atlas():
+                try:
+                    atlas = self.create_atlas_pics(self.params.session_name, db_session, magellon_session)
+                    if isinstance(atlas, dict) and atlas.get("error"):
+                        logger.error("No atlas for %s: %s", self.params.session_name, atlas["error"])
+                except Exception:   # a missing atlas mustn't stop the import
+                    logger.exception("No atlas for %s", self.params.session_name)
+
+            grid = self._grid_image_names()
             for task in tasks:
-                self.run_task(task, magellon_session)
+                if task.file_name in grid:
+                    self.run_task(task, magellon_session)
+            if grid:
+                make_atlas()
+            for task in tasks:
+                if task.file_name not in grid:
+                    self.run_task(task, magellon_session)
+            if not grid:   # the grid images couldn't be listed: try at the end
+                make_atlas()
             self._emit_step_progress(force=True)
-            self.create_atlas_pics(self.params.session_name, db_session,magellon_session)
         except Exception as e:
-            print("An unexpected error occurred:", str(e))
+            logger.exception("Import of %s stopped early: %s", self.params.session_name, e)
         finally:
             self.close_connections()
 
@@ -883,8 +900,26 @@ class LeginonFrameTransferJobService:
         except Exception as e:
             return {"error": str(e)}
 
+    def _grid_image_names(self) -> set:
+        """File names of the session's grid images: the atlas tiles."""
+        try:
+            self.open_leginon_connection()
+            self.leginon_db_connection.ping(reconnect=True)
+            self.leginon_cursor.execute(
+                "SELECT a.filename FROM AcquisitionImageData a JOIN SessionData s ON a.`REF|SessionData|session` = s.DEF_id "
+                "WHERE s.name = %s AND a.label = %s", (self.params.session_name, "Grid"))
+            return {row["filename"] for row in self.leginon_cursor.fetchall()}
+        except Exception:
+            logger.exception("Could not list the grid images of %s; the atlas comes last", self.params.session_name)
+            return set()
+
     def create_atlas_pics(self, session_name: str, db_session: Session,magellon_session :Msession):
         try:
+            # The atlas comes after every image: a long import leaves the
+            # Leginon connection idle past the server's wait_timeout (8 h),
+            # which closed it and lost the atlas. Reconnect first.
+            self.open_leginon_connection()
+            self.leginon_db_connection.ping(reconnect=True)
             # Execute the first query to get session_id
             query = "SELECT SessionData.DEF_id FROM SessionData WHERE SessionData.name = %s"
             self.leginon_cursor.execute(query, (session_name,))
@@ -892,7 +927,7 @@ class LeginonFrameTransferJobService:
             leginon_session_id = session_result["DEF_id"]
 
         except Exception as e:
-            print(f"Error fetching session_id: {e}")
+            logger.error("Atlas for %s: could not read the Leginon session: %s", session_name, e)
             return {"error": f"Error fetching session_id: {e}"}
 
         query1 = "SELECT * FROM ImageTargetListData WHERE `REF|SessionData|session` = %s AND mosaic = %s"
