@@ -84,7 +84,9 @@ export function pointFromBackendPick(
         type: 'auto',
         confidence: confidenceFromScore(score, isTopaz),
         score,
-        radius: Number.isFinite(radius) && radius > 0 ? radius : undefined,
+        // Topaz's radius is its pick spacing, not the particle size: draw its
+        // picks at the particle size set in the toolbar instead.
+        radius: !isTopaz && Number.isFinite(radius) && radius > 0 ? radius : undefined,
         class: score >= threshold ? '1' : '4',
         timestamp: Date.now(),
     };

@@ -1,11 +1,12 @@
 """Export part of a session as a folder of links and star files."""
 import logging
 import os
-from typing import Literal
+from typing import Literal, Optional
 from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from fastapi.concurrency import run_in_threadpool
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from core.sqlalchemy_row_level_security import check_session_access
@@ -27,8 +28,15 @@ class ExportStart(ExportSelection):
     name: str
 
 
+class NewPicks(BaseModel):
+    """A new Topaz run, for a session without picks."""
+    diameter_angstrom: float = Field(gt=0, le=2000)
+    threshold: float = Field(default=-3.0, ge=-8, le=8)
+
+
 class ProcessMissing(ExportSelection):
     step: Literal["motioncor", "ctf", "picks"]
+    new_picks: Optional[NewPicks] = None
 
 
 def _session(db: Session, name: str, user_id: UUID, action: str = "read") -> Msession:
@@ -59,6 +67,8 @@ def preview(sel: ExportSelection, db: Session = Depends(get_db), user_id: UUID =
     for step, kind in session_processing.JOB_KINDS.items():
         if step in summary["steps"]:
             summary["steps"][step]["running_job"] = session_processing.active_job(db, session, kind)
+    # Picking may be making a run the selection doesn't name yet.
+    summary["picking_job"] = session_processing.picking_job(db, session)
     return summary
 
 
@@ -67,10 +77,14 @@ async def process_missing(request: ProcessMissing, background: BackgroundTasks, 
                           user_id: UUID = Depends(get_current_user_id)):
     """Run MotionCor, CTF or picking on the images of this selection that lack it."""
     session = _session(db, request.session_name, user_id, action="write")
-    sel = ExportSelection(**request.model_dump(exclude={"step"}))
+    sel = ExportSelection(**request.model_dump(exclude={"step", "new_picks"}))
     if request.step == "ctf":
         sel.ctf = True
-    if request.step == "picks" and not sel.picking_run_name:
+    picker = None
+    if request.step == "picks" and request.new_picks:
+        sel.picks, sel.images = True, True
+        sel.picking_run_name = session_processing.new_run_name(db, session)
+    elif request.step == "picks" and not sel.picking_run_name:
         raise HTTPException(422, "Choose which picks to complete")
     if request.step != "picks":
         sel.max_resolution = None      # the limit needs CTF: run on all of them
@@ -78,7 +92,12 @@ async def process_missing(request: ProcessMissing, background: BackgroundTasks, 
     missing = plan.missing.get(request.step) or []
     try:
         if request.step == "picks":
-            return session_processing.start_picks(db, session, sel.picking_run_name, missing, user_id)
+            if request.new_picks:
+                if not missing:
+                    raise session_processing.CannotRun("No motion-corrected images match this selection.")
+                picker = session_processing.topaz_picker(db, session, missing, request.new_picks.diameter_angstrom,
+                                                         request.new_picks.threshold)
+            return session_processing.start_picks(db, session, sel.picking_run_name, missing, user_id, picker)
         job, new = session_processing.start_step(db, session, request.step, missing, str(user_id))
     except session_processing.CannotRun as exc:
         raise HTTPException(422, str(exc))
@@ -87,7 +106,7 @@ async def process_missing(request: ProcessMissing, background: BackgroundTasks, 
     return job
 
 
-_PROCESS_KINDS = (*session_processing.JOB_KINDS.values(), "particle-picking/template-picker")
+_PROCESS_KINDS = (*session_processing.JOB_KINDS.values(), session_processing.PICKING_KIND)
 
 
 def _process_job(db: Session, job_id: UUID, user_id: UUID, action: str) -> ImageJob:
@@ -110,9 +129,14 @@ def process_stop(job_id: UUID, db: Session = Depends(get_db), user_id: UUID = De
     """Stop sending images, and stop waiting for the ones already sent
     (their results are still saved when they come). Also clears a run whose
     results were lost, e.g. after a restart."""
-    _process_job(db, job_id, user_id, "write")
+    job = _process_job(db, job_id, user_id, "write")
     job_manager.request_cancel(str(job_id))
-    return job_manager.cancel_job(str(job_id), reason="Stopped")
+    stopped = job_manager.cancel_job(str(job_id), reason="Stopped")
+    if job.plugin_id == session_processing.PICKING_KIND:
+        # cancel_job clears the flag the picking loop checks: set it again so
+        # the loop stops before its next image.
+        job_manager.request_cancel(str(job_id))
+    return stopped
 
 
 @session_export_router.post("/session/start")

@@ -6,7 +6,8 @@ code, same settings, same gain), using what the import stored: its request
 Only the frame count isn't stored; it is read from Leginon (read only).
 
 Picks repeat the picker and settings of the latest job that wrote the run.
-A run of hand picks has none, so it can't be repeated here.
+A run of hand picks has none, so it can't be repeated here. A session with no
+picks gets a new Topaz run from the particle diameter the user gives.
 
 Each run is a job with one task per image. Results come back through the
 usual result processor, which settles the job when every image has reported.
@@ -33,6 +34,7 @@ logger = logging.getLogger(__name__)
 
 STEPS = {"motioncor": "MotionCor", "ctf": "CTF"}
 JOB_KINDS = {"motioncor": "session-motioncor", "ctf": "session-ctf"}
+PICKING_KIND = "particle-picking/template-picker"   # what batch picking jobs are filed under
 
 
 class CannotRun(Exception):
@@ -227,13 +229,55 @@ def describe_picker(picker: Dict[str, Any]) -> str:
     return ", ".join(parts)
 
 
-def start_picks(db: Session, session: Msession, run_name: str, image_ids: List[Any], user_id) -> Dict[str, Any]:
-    from controllers.particle_picking_controller import _PLUGIN_ID, _run_batch_job
+TOPAZ_SCALE = 8      # Topaz shrinks the image this much before picking
+
+
+def picking_job(db: Session, session: Msession) -> Optional[str]:
+    """A batch picking job of this session that is still going."""
+    job = (db.query(ImageJob.oid)
+           .filter(ImageJob.msession_id == str(session.oid), ImageJob.plugin_id == PICKING_KIND,
+                   ImageJob.status_id.in_((STATUS_QUEUED, STATUS_RUNNING)),
+                   text("JSON_EXTRACT(image_job.settings, '$.num_images') IS NOT NULL"))
+           .order_by(ImageJob.created_date.desc()).first())
+    return str(job[0]) if job else None
+
+
+def new_run_name(db: Session, session: Msession) -> str:
+    from datetime import datetime
+    from services.session_export import PICKING_TYPE
+    from models.sqlalchemy_models import ImageMetaData
+    taken = {r[0] for r in (db.query(ImageMetaData.name).join(Image, Image.oid == ImageMetaData.image_id)
+                            .filter(Image.session_id == session.oid, ImageMetaData.type == PICKING_TYPE).distinct())}
+    base = f"Topaz {datetime.now():%Y-%m-%d %H:%M}"
+    name, n = base, 2
+    while name in taken:
+        name, n = f"{base} ({n})", n + 1
+    return name
+
+
+def topaz_picker(db: Session, session: Msession, image_ids: List[Any], diameter: float, threshold: float) -> Dict[str, Any]:
+    """Topaz settings for a new run. Its radius is the closest two picks may
+    be, in the shrunk image's pixels: one particle diameter, so touching
+    particles are both picked but one particle isn't picked twice. Picking
+    works on the original image, so its pixel size is used."""
+    from services.session_export import raw_pixel_size
+    pixel = next((p for p in (raw_pixel_size(i) for i in db.query(Image).filter(Image.oid.in_(image_ids[:5])).all()) if p), None)
+    if not pixel:
+        raise CannotRun("Could not read the pixel size of these images.")
+    radius = max(1, round(diameter / (pixel * TOPAZ_SCALE)))
+    return {"backend": "topaz", "params": {
+        "model": "resnet16", "scale": TOPAZ_SCALE, "radius": radius, "threshold": threshold,
+        "diameter_angstrom": diameter, "image_pixel_size": round(pixel, 4)}}
+
+
+def start_picks(db: Session, session: Msession, run_name: str, image_ids: List[Any], user_id,
+                picker: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    from controllers.particle_picking_controller import _run_batch_job
     from services.particle_picking.models import BatchImageEntry, BatchPickRequest
 
     if not image_ids:
         raise CannotRun("Nothing is missing.")
-    picker = picker_of_run(db, session.name, run_name)
+    picker = picker or picker_of_run(db, session.name, run_name)
     if picker is None:
         raise CannotRun("These picks have no saved picker settings (hand picks?). Pick the missing images on the picking page.")
     names = dict(db.query(Image.oid, Image.name).filter(Image.oid.in_(image_ids)).all())
@@ -242,7 +286,7 @@ def start_picks(db: Session, session: Msession, run_name: str, image_ids: List[A
         backend=picker["backend"],
         images=[BatchImageEntry(oid=str(i), name=names[i]) for i in image_ids if i in names])
     job = job_manager.create_job(
-        plugin_id=_PLUGIN_ID, name=f"Batch particle picking ({len(request.images)} images)",
+        plugin_id=PICKING_KIND, name=f"Batch particle picking ({len(request.images)} images)",
         settings={"session_name": session.name, "num_images": len(request.images), "ipp_name": run_name,
                   "picker_params": picker["params"], "backend": picker["backend"],
                   "image_ids": [e.oid for e in request.images]},

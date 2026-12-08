@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-    Alert, Box, Button, Checkbox, FormControlLabel, LinearProgress, MenuItem, Stack, TextField, Typography,
+    Alert, Box, Button, Checkbox, CircularProgress, FormControlLabel, LinearProgress, MenuItem, Stack, TextField, Typography,
 } from '@mui/material';
 import { settings } from '../../../shared/config/settings.ts';
 import getAxiosClient from '../../../shared/api/AxiosClient.ts';
@@ -16,6 +16,7 @@ type StepState = { done: number; missing: number; picker?: string | null; runnin
 type Preview = {
     images: number; with_ctf: number; with_picks: number; particles: number; overview: number;
     skipped: Record<string, number>; steps?: Partial<Record<Step, StepState>>;
+    picking_job?: string | null;   // a picking batch still going in this session
 };
 type RunJob = {
     job_id: string; status: string; progress: number; error?: string | null;
@@ -60,6 +61,13 @@ const remember = (id: string | null) => {
 };
 const remembered = () => { try { return localStorage.getItem(JOB_KEY); } catch { return null; } };
 
+const Working = ({ text }: { text: string }) => (
+    <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
+        <CircularProgress size={14} />
+        <Typography variant="body2" color="text.secondary">{text}</Typography>
+    </Stack>
+);
+
 const LeftOut = ({ skipped }: { skipped: Record<string, number> }) => {
     const rows = Object.entries(skipped);
     if (!rows.length) return null;
@@ -97,6 +105,9 @@ export const SessionExportComponent = () => {
     const [runNote, setRunNote] = useState<string | null>(null);
     const [recount, setRecount] = useState(0);
     const lastSelection = useRef<unknown>(null);
+    const [runsReload, setRunsReload] = useState(0);
+    const [newPicks, setNewPicks] = useState<{ open: boolean; diameter: string; threshold: string }>(
+        { open: false, diameter: '', threshold: '-3' });
 
     useEffect(() => {
         apiClient.get('/web/sessions').then((r) => setSessions(r.data))
@@ -121,7 +132,7 @@ export const SessionExportComponent = () => {
             })
             .catch((e) => { if (current) { setRunsFor(session); setError(apiErrorMessage(e, 'Could not load the particle picks')); } });
         return () => { current = false; };
-    }, [session]);
+    }, [session, runsReload]);
 
     const loadingPicks = !!session && runsFor !== session;
     const noPicks = !!session && (loadingPicks || runs.length === 0);
@@ -173,10 +184,11 @@ export const SessionExportComponent = () => {
         for (const [step, state] of Object.entries(preview?.steps ?? {}) as [Step, StepState][]) {
             if (state.running_job) found[step] = state.running_job;
         }
+        if (preview?.picking_job) found.picks = preview.picking_job;
         if (Object.keys(found).length) setRunIds((ids) => ({ ...found, ...ids }));
     }, [preview]);
 
-    useEffect(() => { setRunIds({}); setRunJobs({}); setRunNote(null); }, [session]);
+    useEffect(() => { setRunIds({}); setRunJobs({}); setRunNote(null); setNewPicks((n) => ({ ...n, open: false })); }, [session]);
 
     const runKey = Object.entries(runIds).map(([k, v]) => `${k}:${v}`).sort().join(',');
     useEffect(() => {
@@ -194,6 +206,10 @@ export const SessionExportComponent = () => {
                         setRunIds((now) => { const next = { ...now }; delete next[step]; return next; });
                         setRunNote(runOutcome(STEP_NAME[step], data));
                         setRecount((n) => n + 1);
+                        if (step === 'picks') {   // a new run shows up in the list
+                            setRunsReload((n) => n + 1);
+                            if (data.status === 'completed') setParts((p) => ({ ...p, picks: true, images: true }));
+                        }
                     }
                 } catch (e) {
                     if (!live) return;
@@ -209,10 +225,10 @@ export const SessionExportComponent = () => {
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [runKey]);
 
-    const runStep = async (step: Step) => {
+    const runStep = async (step: Step, extra: Record<string, unknown> = {}) => {
         setRunNote(null);
         try {
-            const { data } = await apiClient.post<RunJob>('/export/session/process', { ...selection, step });
+            const { data } = await apiClient.post<RunJob>('/export/session/process', { ...selection, step, ...extra });
             setRunJobs((jobs) => ({ ...jobs, [step]: data }));
             setRunIds((ids) => ({ ...ids, [step]: data.job_id }));
         } catch (e) {
@@ -226,23 +242,49 @@ export const SessionExportComponent = () => {
     };
     const processing = Object.keys(runIds).length > 0;
 
-    const StepLine = ({ part }: { part: Part }) => {
-        const step = STEP_OF[part];
-        const state = step && parts[part] ? preview?.steps?.[step] : undefined;
-        if (!step || !state) return null;
-        if (runIds[step]) {
-            const progress = runJobs[step]?.progress ?? 0;
+    const RunLine = ({ step, images }: { step: Step; images?: number }) => {
+        const progress = runJobs[step]?.progress ?? 0;
+        const what = images ? ` on ${count(images)} ${images === 1 ? 'image' : 'images'}` : '';
+        return (
+            <Box sx={{ pl: 4, pr: 2, mb: 1 }} data-testid={`step-${step}`}>
+                <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
+                    <CircularProgress size={14} />
+                    <Typography variant="body2">Running {STEP_NAME[step]}{what}… {progress}%</Typography>
+                    <Button size="small" color="error" onClick={() => stopStep(step)}>Stop</Button>
+                </Stack>
+                <LinearProgress variant="determinate" value={progress} sx={{ mt: 0.5 }} />
+            </Box>
+        );
+    };
+
+    // A session without picks: start a Topaz run on the images being exported.
+    const validDiameter = Number(newPicks.diameter) > 0 && Number(newPicks.diameter) <= 2000;
+    const validThreshold = newPicks.threshold.trim() !== '' && Number(newPicks.threshold) >= -8 && Number(newPicks.threshold) <= 8;
+    const NoPicksLine = () => {
+        if (runIds.picks) return <RunLine step="picks" />;
+        if (!preview || !preview.images) return null;
+        if (!newPicks.open) {
             return (
-                <Box sx={{ pl: 4, pr: 2, mb: 1 }} data-testid={`step-${step}`}>
-                    <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
-                        <Typography variant="body2">Running {STEP_NAME[step]} on {count(state.missing)} {state.missing === 1 ? 'image' : 'images'}… {progress}%</Typography>
-                        <Button size="small" color="error" onClick={() => stopStep(step)}>Stop</Button>
-                    </Stack>
-                    <LinearProgress variant="determinate" value={progress} sx={{ mt: 0.5 }} />
-                </Box>
+                <Stack direction="row" spacing={1} sx={{ pl: 4, mb: 1, alignItems: 'center' }} data-testid="step-new-picks">
+                    <Typography variant="body2" color="warning.main">Not picked yet</Typography>
+                    <Button size="small" variant="outlined" onClick={() => setNewPicks((n) => ({ ...n, open: true }))}>Pick particles</Button>
+                </Stack>
             );
         }
+        return null;
+    };
+
+    const StepLine = ({ part }: { part: Part }) => {
+        const step = STEP_OF[part];
+        if (!step || !parts[part]) return null;
+        const state = preview?.steps?.[step];
+        if (runIds[step]) return <RunLine step={step} images={state?.missing} />;
+        if (checking) {
+            return <Box sx={{ pl: 4, mb: 1 }} data-testid={`step-${step}-checking`}><Working text="Checking what's missing…" /></Box>;
+        }
+        if (!state) return null;
         if (!state.missing) {
+
             return <Typography variant="body2" color="success.main" sx={{ pl: 4, mb: 1 }} data-testid={`step-${step}`}>
                 {count(state.done)} done, none missing</Typography>;
         }
@@ -319,7 +361,7 @@ export const SessionExportComponent = () => {
                 <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: '1fr 1fr' } }}>
                     {PARTS.map((p) => {
                         const none = (p.key === 'picks' || p.key === 'particles') && noPicks;
-                        const why = loadingPicks ? 'Checking for picks…' : 'No picks in this session';
+                        const why = loadingPicks ? '' : 'No picks in this session';
                         return (
                             <Box key={p.key}>
                                 <FormControlLabel disabled={none}
@@ -328,6 +370,30 @@ export const SessionExportComponent = () => {
                                     label={<span>{p.label} <Typography component="span" variant="body2" color="text.secondary">
                                         {none ? why : p.help}</Typography></span>} />
                                 {!none && <StepLine part={p.key} />}
+                                {p.key === 'picks' && loadingPicks && <Box sx={{ pl: 4, mb: 1 }}><Working text="Checking for picks…" /></Box>}
+                                {p.key === 'picks' && none && !loadingPicks && <NoPicksLine />}
+                                {p.key === 'picks' && none && !loadingPicks && newPicks.open && !runIds.picks && (
+                                    <Box sx={{ pl: 4, pr: 2, mb: 1 }} data-testid="new-picks-form">
+                                        <Stack direction="row" spacing={1} sx={{ alignItems: 'flex-start', mt: 1 }}>
+                                            <TextField label="Particle diameter (Å)" type="number" size="small" value={newPicks.diameter}
+                                                error={newPicks.diameter !== '' && !validDiameter} sx={{ width: 170 }} placeholder="e.g. 120"
+                                                onChange={(e) => setNewPicks((n) => ({ ...n, diameter: e.target.value }))} />
+                                            <TextField label="Threshold" type="number" size="small" value={newPicks.threshold}
+                                                error={!validThreshold} sx={{ width: 110 }} slotProps={{ htmlInput: { step: 0.25 } }}
+                                                onChange={(e) => setNewPicks((n) => ({ ...n, threshold: e.target.value }))} />
+                                        </Stack>
+                                        <Typography variant="caption" color="text.secondary" component="div" sx={{ mt: 0.5 }}>
+                                            Topaz (resnet16) on the {count(preview?.images ?? 0)} images below. A lower threshold finds more particles.
+                                            Check a few images on the picking page first if you're unsure of the settings.</Typography>
+                                        <Stack direction="row" spacing={1} sx={{ mt: 0.5 }}>
+                                            <Button size="small" variant="contained" disabled={!validDiameter || !validThreshold || !preview?.images}
+                                                onClick={() => runStep('picks', { new_picks: {
+                                                    diameter_angstrom: Number(newPicks.diameter), threshold: Number(newPicks.threshold) } })}>
+                                                Start picking</Button>
+                                            <Button size="small" onClick={() => setNewPicks((n) => ({ ...n, open: false }))}>Cancel</Button>
+                                        </Stack>
+                                    </Box>
+                                )}
                             </Box>
                         );
                     })}
@@ -370,7 +436,7 @@ export const SessionExportComponent = () => {
                 </Stack>
             </Box>
 
-            {checking && <Typography variant="body2" color="text.secondary">Counting…</Typography>}
+            {checking && <Working text="Counting the images…" />}
             {preview && (
                 <Alert severity={empty ? 'warning' : 'info'} data-testid="export-preview">
                     {empty ? 'Nothing matches this selection.' : (

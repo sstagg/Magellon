@@ -82,10 +82,11 @@ _PLUGIN_ID = "particle-picking/template-picker"
 _CATEGORY = "particle_picking"
 
 
-def _confidence_from_score(score: float) -> float:
-    if not math.isfinite(score):
-        return 0.0
-    return max(0.0, min(score, 1.0))
+def _confidence_from_score(score: float, is_topaz: bool = False) -> float:
+    """0..1 for display. Topaz scores are log-likelihoods: a sigmoid, as the
+    picking page uses for previews; correlation scores are clamped."""
+    from services.task_output_processor import _confidence_from_score as confidence
+    return confidence(score, is_log_likelihood=is_topaz)
 
 
 def _point_from_raw_pick(
@@ -93,6 +94,7 @@ def _point_from_raw_pick(
     idx: int,
     now_ts: int,
     threshold: float,
+    is_topaz: bool = False,
 ) -> Dict[str, Any]:
     score = float(p.get("score", 0.0))
     center = p.get("center")
@@ -105,13 +107,15 @@ def _point_from_raw_pick(
         "y": y,
         "id": f"auto-{now_ts}-{idx}",
         "type": "auto",
-        "confidence": _confidence_from_score(score),
+        "confidence": _confidence_from_score(score, is_topaz),
         "score": score,
         "class": "1" if score >= threshold else "4",
         "timestamp": now_ts,
     }
     radius = p.get("radius")
-    if isinstance(radius, (int, float)) and radius > 0:
+    # Topaz's radius is its pick spacing, not the particle size: leave it out
+    # so the page draws the particle size the user set.
+    if not is_topaz and isinstance(radius, (int, float)) and radius > 0:
         point["radius"] = float(radius)
     return point
 
@@ -1502,7 +1506,7 @@ async def _run_batch_job(
                     raw_particles = _load_particles_from_plugin_output(body)
                     now_ts = int(datetime.now().timestamp() * 1000)
                     points = [
-                        _point_from_raw_pick(p, idx, now_ts, threshold)
+                        _point_from_raw_pick(p, idx, now_ts, threshold, is_topaz)
                         for idx, p in enumerate(raw_particles)
                     ]
 

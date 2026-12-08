@@ -409,7 +409,7 @@ class TaskOutputProcessor:
                                     "class": "1" if score >= threshold else "4",
                                     "timestamp": now_ms,
                                 }
-                                if radius > 0:
+                                if radius > 0 and not is_topaz:   # Topaz's is its pick spacing
                                     point["radius"] = radius
                                 particles_payload.append(point)
                         if particles_payload and image_shape is None:
