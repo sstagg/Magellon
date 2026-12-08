@@ -21,11 +21,9 @@ export function recordPoints(record: ParticlePickingDto | null | undefined): Poi
     return Array.isArray(data) ? (data as Point[]) : [];
 }
 
-/** Picks made by a picker (Topaz, template, batch), as opposed to by hand. */
+/** Picks made by a picker (Topaz, template, batch), as opposed to by hand: the backend decides. */
 export function isAutomaticRecord(record: ParticlePickingDto): boolean {
-    if (/^(auto-pick|topaz|template|batch)/i.test(record.name ?? '')) return true;
-    const points = recordPoints(record);
-    return points.length > 0 && points.some((p) => p.type === 'auto');
+    return record.automatic === true;
 }
 
 const STORAGE_KEY = 'magellon.pickLayers.v1';

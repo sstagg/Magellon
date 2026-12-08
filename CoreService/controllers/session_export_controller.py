@@ -60,6 +60,8 @@ def preview(sel: ExportSelection, db: Session = Depends(get_db), user_id: UUID =
     """What this selection would export, without writing anything."""
     session = _session(db, sel.session_name, user_id)
     summary = build_plan(db, session, sel).summary()
+    # Space the particle stacks will take: one float32 box per particle.
+    summary["stack_bytes"] = summary["particles"] * sel.box_size ** 2 * 4 if sel.particles else 0
     picks = summary["steps"].get("picks")
     if picks and picks["missing"]:
         picker = session_processing.picker_of_run(db, session.name, sel.picking_run_name)

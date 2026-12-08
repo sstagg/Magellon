@@ -24,6 +24,7 @@ import {settings} from "../../shared/config/settings.ts";
 import DirectoryTreeView from "../../shared/ui/DirectoryTreeView.tsx";
 import getAxiosClient from '../../shared/api/AxiosClient.ts';
 import { apiErrorMessage } from '../../shared/api/apiError.ts';
+import { useDrawerOpen } from '../../shared/lib/useDrawerOpen.ts';
 
 const apiClient = getAxiosClient(settings.ConfigData.SERVER_API_URL);
 
@@ -33,11 +34,35 @@ interface MRCViewerProps {
 }
 
 interface ImageData {
-    images: number[][][];
     total_images: number;
     height: number;
     width: number;
 }
+
+/** One slice as a picture the backend draws (brightness and contrast applied
+ *  there); the browser only shows it. */
+const MrcSlice: React.FC<{ path: string; index: number; brightness: number; contrast: number; size: number }> = (
+    { path, index, brightness, contrast, size }) => {
+    const [url, setUrl] = useState<string | null>(null);
+    useEffect(() => {
+        let current = true;
+        let made: string | null = null;
+        const timer = setTimeout(() => {   // wait for the sliders to settle
+            apiClient.get('/web/mrc/slice.png', {
+                params: { file_path: path, index, brightness, contrast, max_size: size },
+                responseType: 'blob',
+            }).then((r) => {
+                if (!current) return;
+                made = URL.createObjectURL(r.data);
+                setUrl(made);
+            }).catch(() => { if (current) setUrl(null); });
+        }, 250);
+        return () => { current = false; clearTimeout(timer); if (made) URL.revokeObjectURL(made); };
+    }, [path, index, brightness, contrast, size]);
+    return url
+        ? <img src={url} alt={`MRC Image ${index + 1}`} style={{ width: '100%', height: 'auto', display: 'block' }} />
+        : <Box sx={{ aspectRatio: '1', bgcolor: 'grey.200' }} />;
+};
 
 interface MetadataType {
     [key: string]: number[];
@@ -98,42 +123,12 @@ const MrcViewerPageView: React.FC<MRCViewerProps> = ({mrcFilePath = "C:\\Users\\
     const [contrast, setContrast] = useState(50);
     const [showSidePanels, setShowSidePanels] = useState(true);
 
-    // Track drawer state from localStorage to adjust layout
-    const [isDrawerOpen, setIsDrawerOpen] = useState(() => {
-        const savedState = localStorage.getItem('drawerOpen');
-        return savedState ? JSON.parse(savedState) : false;
-    });
-
-    // Listen for drawer state changes
-    useEffect(() => {
-        const handleStorageChange = () => {
-            const savedState = localStorage.getItem('drawerOpen');
-            setIsDrawerOpen(savedState ? JSON.parse(savedState) : false);
-        };
-
-        // Listen for storage changes (when drawer state changes)
-        window.addEventListener('storage', handleStorageChange);
-
-        // Also check periodically in case of same-tab changes
-        const interval = setInterval(handleStorageChange, 100);
-
-        return () => {
-            window.removeEventListener('storage', handleStorageChange);
-            clearInterval(interval);
-        };
-    }, []);
+    const isDrawerOpen = useDrawerOpen();
 
     useEffect(() => {
         const fetchImages = async () => {
             try {
-                const startIdx = (page - 1) * itemsPerPage;
-                const response = await apiClient.get('/web/mrc/', {
-                    params: {
-                        file_path: mrcFilePath,
-                        start_idx: startIdx,
-                        count: itemsPerPage
-                    }
-                });
+                const response = await apiClient.get('/web/mrc/info', { params: { file_path: mrcFilePath } });
                 setImageData(response.data);
             } catch (error) {
                 console.error('Error fetching images:', apiErrorMessage(error, 'unknown error'));
@@ -144,79 +139,13 @@ const MrcViewerPageView: React.FC<MRCViewerProps> = ({mrcFilePath = "C:\\Users\\
         fetchImages();
     }, [mrcFilePath, page, itemsPerPage]);
 
-    const adjustImageData = (imageArray: number[][], scale: number) => {
-        if (!imageArray || imageArray.length === 0 || imageArray[0].length === 0) {
-            console.error('Invalid imageArray data');
-            return null;
-        }
+    // The slices on this page of the grid.
+    const firstSlice = (page - 1) * itemsPerPage;
+    const sliceIndexes = imageData
+        ? Array.from({ length: Math.max(0, Math.min(itemsPerPage, imageData.total_images - firstSlice)) }, (_, k) => firstSlice + k)
+        : [];
 
-        const originalHeight = imageArray.length;
-        const originalWidth = imageArray[0].length;
-        const scaledHeight = Math.round(originalHeight * scale);
-        const scaledWidth = Math.round(originalWidth * scale);
-
-        const scaledArray = Array.from({length: scaledHeight}, () =>
-            new Array(scaledWidth).fill(0)
-        );
-
-        for (let y = 0; y < scaledHeight; y++) {
-            for (let x = 0; x < scaledWidth; x++) {
-                const originalY = Math.floor(y / scale);
-                const originalX = Math.floor(x / scale);
-                scaledArray[y][x] = imageArray[originalY][originalX];
-            }
-        }
-
-        const adjustedArray = scaledArray.map(row =>
-            row.map(pixel => {
-                let adjusted = pixel * (brightness / 50);
-                adjusted = 128 + (contrast / 50) * (adjusted - 128);
-                return Math.max(0, Math.min(255, adjusted));
-            })
-        );
-
-        return adjustedArray;
-    };
-
-    const renderImage = (
-        imageArray: number[][],
-        index: number,
-        scale: number
-    ) => {
-        if (!imageArray || imageArray.length === 0 || imageArray[0].length === 0) {
-            return <div>Error: Invalid image data</div>;
-        }
-
-        const adjustedData = adjustImageData(imageArray, scale);
-
-        if (!adjustedData || adjustedData.length === 0 || !adjustedData[0]) {
-            return <div>Error: Failed to adjust image data</div>;
-        }
-
-        const canvas = document.createElement('canvas');
-        const ctx = canvas.getContext('2d');
-        if (!ctx) return null;
-
-        const scaledHeight = adjustedData.length;
-        const scaledWidth = adjustedData[0].length;
-
-        canvas.width = scaledWidth;
-        canvas.height = scaledHeight;
-
-        const canvasImageData = ctx.createImageData(scaledWidth, scaledHeight);
-        for (let i = 0; i < scaledHeight; i++) {
-            for (let j = 0; j < scaledWidth; j++) {
-                const pixelIndex = (i * scaledWidth + j) * 4;
-                const value = adjustedData[i][j];
-                canvasImageData.data[pixelIndex] = value;
-                canvasImageData.data[pixelIndex + 1] = value;
-                canvasImageData.data[pixelIndex + 2] = value;
-                canvasImageData.data[pixelIndex + 3] = 255;
-            }
-        }
-
-        ctx.putImageData(canvasImageData, 0, 0);
-
+    const renderImage = (index: number) => {
         return (
             <Card
                 key={index}
@@ -236,15 +165,8 @@ const MrcViewerPageView: React.FC<MRCViewerProps> = ({mrcFilePath = "C:\\Users\\
                 onClick={() => setSelectedImage(index)}
             >
                 <Box sx={{ position: 'relative', p: 0.25 }}>
-                    <img
-                        src={canvas.toDataURL()}
-                        alt={`MRC Image ${index + 1}`}
-                        style={{
-                            width: '100%',
-                            height: 'auto',
-                            display: 'block',
-                        }}
-                    />
+                    <MrcSlice path={mrcFilePath} index={index} brightness={brightness} contrast={contrast}
+                        size={Math.round(256 * scale)} />
                     <Chip
                         label={index + 1}
                         size="small"
@@ -461,13 +383,13 @@ const MrcViewerPageView: React.FC<MRCViewerProps> = ({mrcFilePath = "C:\\Users\\
                                         overflow: 'auto',
                                         backgroundColor: 'grey.50'
                                     }}>
-                                        {imageData?.images?.length ? (
+                                        {sliceIndexes.length ? (
                                             <Grid container spacing={0.5} sx={{
                                                 justifyContent: 'flex-start'
                                             }}>
-                                                {imageData.images.map((image, index) => (
+                                                {sliceIndexes.map((index) => (
                                                     <Grid key={index} size={getGridColumns()}>
-                                                        {renderImage(image, index, scale)}
+                                                        {renderImage(index)}
                                                     </Grid>
                                                 ))}
                                             </Grid>
@@ -712,13 +634,13 @@ const MrcViewerPageView: React.FC<MRCViewerProps> = ({mrcFilePath = "C:\\Users\\
                             overflow: 'auto',
                             backgroundColor: 'grey.50'
                         }}>
-                            {imageData?.images?.length ? (
+                            {sliceIndexes.length ? (
                                 <Grid container spacing={0.25} sx={{
                                     justifyContent: 'flex-start'
                                 }}>
-                                    {imageData.images.map((image, index) => (
+                                    {sliceIndexes.map((index) => (
                                         <Grid key={index} size={getGridColumns()}>
-                                            {renderImage(image, index, scale)}
+                                            {renderImage(index)}
                                         </Grid>
                                     ))}
                                 </Grid>

@@ -214,6 +214,7 @@ export const ParticlePickingTab: React.FC<ParticlePickingTabProps> = ({
         isAutoPickingRunning,
         autoPickingProgress,
         imageShape,
+        circleSizes,
         setImageShape,
         setNaturalShape,
         scaleUnknown,
@@ -249,10 +250,10 @@ export const ParticlePickingTab: React.FC<ParticlePickingTabProps> = ({
         savedPickings: ImageParticlePickings,
     });
 
-    // Scale the default display radius to the coordinate space (reference: 15px at 1024 wide).
-    const DEFAULT_PARTICLE_RADIUS = imageShape ? Math.round(imageShape[1] / 1024 * 15) : 15;
+    // Circle sizes for drawing picks come from the backend with the image size.
+    const DEFAULT_PARTICLE_RADIUS = circleSizes?.defaultRadius ?? 15;
     const PARTICLE_RADIUS = customParticleRadius ?? DEFAULT_PARTICLE_RADIUS;
-    const PARTICLE_RADIUS_MAX = imageShape ? Math.max(64, Math.round(imageShape[1] / 8)) : 256;
+    const PARTICLE_RADIUS_MAX = circleSizes?.maxRadius ?? 256;
 
     // --- Layers: the image's picking records ---
     const records = useMemo(
@@ -269,18 +270,23 @@ export const ParticlePickingTab: React.FC<ParticlePickingTabProps> = ({
         oid: record.oid,
         name: record.name ?? 'untitled',
         color: layerColor(index),
-        count: record.oid === activeOid ? particles.length : recordPoints(record).length,
+        // The set being edited counts live; the others as the backend counted them.
+        count: record.oid === activeOid ? particles.length : (record.total ?? 0),
         automatic: isAutomaticRecord(record),
         active: record.oid === activeOid,
         visible: layerPrefs.isVisible(record.oid, activeOid),
         locked: layerPrefs.isLocked(record),
     }));
+    // Counts per set come from the backend; only the set being edited is
+    // counted here, live, since its picks exist only in the browser until saved.
     const imageRows: ImageSetRow[] = records.map((record) => {
-        const points = record.oid === activeOid ? (previewParticles ? particles.filter((p) => !isPreviewPick(p)) : particles) : recordPoints(record);
-        const automatic = isAutomaticRecord(record);
+        const row = { oid: record.oid, name: record.name ?? 'untitled', active: record.oid === activeOid };
+        if (record.oid !== activeOid) return { ...row, total: record.total ?? 0, classes: record.classes ?? null };
+        const points = previewParticles ? particles.filter((p) => !isPreviewPick(p)) : particles;
         const classes: Record<string, number> = {};
         for (const p of points) { const c = String(p.class ?? '1'); classes[c] = (classes[c] ?? 0) + 1; }
-        return { oid: record.oid, name: record.name ?? 'untitled', total: points.length, classes: automatic && !points.some((p) => p.type === 'manual') ? null : classes, active: record.oid === activeOid };
+        const sorted = !isAutomaticRecord(record) || points.some((p) => p.type === 'manual');
+        return { ...row, total: points.length, classes: sorted ? classes : null };
     });
     const activeAutomatic = !!selectedParticlePicking && isAutomaticRecord(selectedParticlePicking);
     // Settings only matter for auto-pick: off for a set picked by hand.

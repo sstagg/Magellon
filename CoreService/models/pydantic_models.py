@@ -1,7 +1,7 @@
 from enum import Enum
 from fastapi import UploadFile, File
 from pydantic import BaseModel, Field, Json, field_validator, ConfigDict
-from typing import Any,Optional, List
+from typing import Any, Dict, Optional, List
 import uuid
 from uuid import UUID
 from datetime import datetime
@@ -11,10 +11,23 @@ class SlackMessage(BaseModel):
     channel: Optional[str] = None
 
 
+class AtlasTileDto(BaseModel):
+    """One image on an atlas: where it sits, as fractions (0..1) of the
+    atlas picture, and which image it is."""
+    x: float
+    y: float
+    width: float
+    height: float
+    name: str
+    id: Optional[str] = None
+    grid: Optional[int] = None    # the grid square number in the image's name ("..._00004gr_...")
+
+
 class AtlasDto(BaseModel):
     oid: uuid.UUID = Field(None, description='Atlas UUID')
     name: str = Field(None, min_length=2, max_length=100, description='Atlas Name')  # the atlas.name column is varchar(100)
     meta: str = Field(None, description='Atlas Meta')
+    tiles: List[AtlasTileDto] = Field(default_factory=list, description='The atlas images, ready to draw')
 
     # model_config = ConfigDict(from_attributes=True)
     class Config:
@@ -351,6 +364,10 @@ class ParticlePickingDto(BaseModel):
     type: Optional[int] = None
     # [rows, cols] of the image the picks are measured on
     image_shape: Optional[List[int]] = Field(default=None, min_length=2, max_length=2)
+    # Worked out by the backend (services/picks_summary.py) for the page to show.
+    automatic: Optional[bool] = None
+    total: Optional[int] = None
+    classes: Optional[Dict[str, int]] = None
 
 
 

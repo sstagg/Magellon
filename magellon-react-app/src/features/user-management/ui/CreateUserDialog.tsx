@@ -8,6 +8,7 @@ import {
     DialogContent,
     DialogActions,
 } from '@mui/material';
+import { usePasswordPolicy } from '../../auth/api/usePasswordPolicy.ts';
 
 interface CreateUserDialogProps {
     open: boolean;
@@ -17,6 +18,7 @@ interface CreateUserDialogProps {
 }
 
 export default function CreateUserDialog({ open, loading, onClose, onCreateUser }: CreateUserDialogProps) {
+    const passwordRule = usePasswordPolicy();
     const [newUserData, setNewUserData] = useState({
         username: '',
         password: '',
@@ -49,6 +51,7 @@ export default function CreateUserDialog({ open, loading, onClose, onCreateUser 
                         fullWidth
                         label="Password"
                         type="password"
+                        helperText={passwordRule}
                         value={newUserData.password}
                         onChange={(e) => setNewUserData({ ...newUserData, password: e.target.value })}
                     />

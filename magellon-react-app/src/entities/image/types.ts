@@ -22,10 +22,22 @@ export interface ImageCtfInfo {
     angleAstigmatism: number | null;       // Angle astigmatism in degrees, can be a number or null
     resolution: number | null;              // Resolution 50% value in Å, can be a number or null
 }
+export interface AtlasTile {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    name: string;
+    id?: string | null;
+    grid?: number | null;
+}
+
 export interface AtlasImageDto {
     oid: string;
     name?: string;
     meta?: string;
+    /** The atlas images, ready to draw (from the backend): position and size as fractions of the picture. */
+    tiles?: AtlasTile[];
 }
 export interface SessionDto {
     Oid: string;

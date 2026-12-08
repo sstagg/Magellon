@@ -1,69 +1,28 @@
-// ---------------------------------------------------------------------------
-// Plugin-specific test-bench presets. Values come from the plugin's own
-// Sandbox README so "pick test image + pick templates + run" just works.
+// Plugin test-bench starting values and pixel sizes come from the backend
+// (services/test_bench_presets.py): the page carries no scientific data.
+import getAxiosClient from '../../../shared/api/AxiosClient.ts';
+import { settings } from '../../../shared/config/settings.ts';
 
-interface PluginPreset {
-    defaults?: Record<string, unknown>;
-    imagePixelSizesByFilename?: Array<{ match: RegExp; apix: number }>;
-    templatePixelSizesByFilename?: Array<{ match: RegExp; apix: number }>;
-}
+const api = getAxiosClient(settings.ConfigData.SERVER_API_URL);
 
-const TEMPLATE_PICKER_PRESET: PluginPreset = {
-    defaults: {
-        diameter_angstrom: 220,
-        invert_templates: true,
-        bin_factor: 4,
-        lowpass_resolution: 12.0,
-        threshold: 0.35,
-    },
-    imagePixelSizesByFilename: [
-        { match: /24may23b/i, apix: 1.230 },
-        { match: /25may06y/i, apix: 0.830 },
-    ],
-    templatePixelSizesByFilename: [
-        { match: /origTemplate/i, apix: 2.646 },
-    ],
-};
-
-const PLUGIN_PRESETS: Record<string, PluginPreset> = {
-    'pp/template-picker': TEMPLATE_PICKER_PRESET,
-    'particle_picking/template picker': TEMPLATE_PICKER_PRESET,
-    'particle_picking/template-picker': TEMPLATE_PICKER_PRESET,
-    'particle_picking/template picker - particle picking': TEMPLATE_PICKER_PRESET,
-};
-
-function presetKey(pluginId: string): string {
+export async function fetchTestDefaults(pluginId: string): Promise<Record<string, unknown>> {
     try {
-        return decodeURIComponent(pluginId).toLowerCase().replace(/\s+/g, ' ').trim();
+        const { data } = await api.get('/particle-picking/test-bench/defaults', { params: { plugin_id: pluginId } });
+        return data ?? {};
     } catch {
-        return pluginId.toLowerCase().replace(/\s+/g, ' ').trim();
+        return {};
     }
 }
 
-function pluginPresetFor(pluginId: string): PluginPreset | undefined {
-    const key = presetKey(pluginId).replace(/—/g, '-');
-    return PLUGIN_PRESETS[key];
-}
-
-export function pluginTestDefaultsFor(pluginId: string): Record<string, unknown> {
-    return pluginPresetFor(pluginId)?.defaults ?? {};
-}
-
-export function imagePixelSizeFor(pluginId: string, path: string): number | null {
-    const preset = pluginPresetFor(pluginId);
-    if (!preset?.imagePixelSizesByFilename) return null;
-    const name = path.split(/[\\/]/).pop() ?? path;
-    return preset.imagePixelSizesByFilename.find((r) => r.match.test(name))?.apix ?? null;
-}
-
-export function templatePixelSizeFor(pluginId: string, paths: string[]): number | null {
-    const preset = pluginPresetFor(pluginId);
-    if (!preset?.templatePixelSizesByFilename || paths.length === 0) return null;
-    // All templates must match the same rule, otherwise don't auto-fill.
-    for (const rule of preset.templatePixelSizesByFilename) {
-        if (paths.every((p) => rule.match.test(p.split(/[\\/]/).pop() ?? p))) {
-            return rule.apix;
-        }
+/** Å per pixel of a test image, or of a set of templates; null when unknown. */
+export async function fetchPixelSize(kind: 'image' | 'template', paths: string[]): Promise<number | null> {
+    if (!paths.length) return null;
+    const query = new URLSearchParams({ kind });
+    paths.forEach((p) => query.append('paths', p));
+    try {
+        const { data } = await api.get(`/particle-picking/test-bench/pixel-size?${query.toString()}`);
+        return typeof data?.pixel_size === 'number' ? data.pixel_size : null;
+    } catch {
+        return null;
     }
-    return null;
 }

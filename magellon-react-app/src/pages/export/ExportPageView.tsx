@@ -9,6 +9,7 @@ import {
 } from '@mui/material';
 import { SessionExportComponent } from '../../features/data-export/ui/SessionExportComponent.tsx';
 import { DownloadIcon } from "lucide-react";
+import { useDrawerOpen } from '../../shared/lib/useDrawerOpen.ts';
 const DRAWER_WIDTH = 240;
 
 export const ExportPageView = () => {
@@ -17,27 +18,7 @@ export const ExportPageView = () => {
     const isMobile = useMediaQuery(theme.breakpoints.down('sm'));
     const _isTablet = useMediaQuery(theme.breakpoints.down('md'));
 
-    // Track drawer state from localStorage to adjust layout
-    const [isDrawerOpen, setIsDrawerOpen] = useState(() => {
-        const savedState = localStorage.getItem('drawerOpen');
-        return savedState ? JSON.parse(savedState) : false;
-    });
-
-    // Listen for drawer state changes
-    useEffect(() => {
-        const handleStorageChange = () => {
-            const savedState = localStorage.getItem('drawerOpen');
-            setIsDrawerOpen(savedState ? JSON.parse(savedState) : false);
-        };
-
-        window.addEventListener('storage', handleStorageChange);
-        const interval = setInterval(handleStorageChange, 100);
-
-        return () => {
-            window.removeEventListener('storage', handleStorageChange);
-            clearInterval(interval);
-        };
-    }, []);
+    const isDrawerOpen = useDrawerOpen();
 
     // Calculate left margin based on drawer state
     const leftMargin = isDrawerOpen ? DRAWER_WIDTH : 0;

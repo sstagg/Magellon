@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from database import get_db
 from models.pydantic_models import ParticlePickingDto
+from services.picks_summary import picks_summary
 from models.sqlalchemy_models import Image, ImageMetaData
 from core.sqlalchemy_row_level_security import check_session_access
 from dependencies.auth import get_current_user_id
@@ -132,8 +133,7 @@ def get_image_particles(
             # estimate from the picks' bounding box and drifts ~5%.
             data=image_meta_data.data,
             data_json=json.dumps(image_meta_data.data_json),
-            # status=particlepickingjobitem.status,
-            # type=particlepickingjobitem.type
+            **picks_summary(image_meta_data.name, image_meta_data.data_json),
         ))
     return response
 
@@ -155,7 +155,11 @@ def get_image_shape(
         raise HTTPException(status_code=403, detail="Access denied to this image")
     try:
         with mrcfile.open(image.path, header_only=True, permissive=True) as mrc:
-            return {"image_shape": [int(mrc.header.ny), int(mrc.header.nx)]}
+            rows, cols = int(mrc.header.ny), int(mrc.header.nx)
+        # Circle sizes for drawing picks, in the image's pixels: a default
+        # (15 px on a 1024-wide picture) and the most the size slider allows.
+        return {"image_shape": [rows, cols], "default_radius": max(1, round(cols / 1024 * 15)),
+                "max_radius": max(64, round(cols / 8))}
     except (OSError, TypeError, ValueError):
         raise HTTPException(status_code=404, detail="The image file could not be read")
 
@@ -236,7 +240,8 @@ async def update_particle_picking(
     except Exception as e:
         db_session.rollback()
         raise HTTPException(status_code=500, detail=f"Error updating Particle picking : {str(e)}")
-    return image_meta_data
+    from fastapi.encoders import jsonable_encoder
+    return {**jsonable_encoder(image_meta_data), **picks_summary(image_meta_data.name, image_meta_data.data_json)}
 
 
 @particles_router.delete("/particle-pickings/{oid}", summary="Delete a set of particle picks")

@@ -13,6 +13,8 @@ export interface CtfTestData {
     output_files?: Array<{ name?: string; path: string }>;
     meta_data?: Array<{ key: string; value: string }>;
     run_command?: string | null;
+    /** The CTF values as the CTF tab shows them, worked out by the backend. */
+    ctf?: CtfData | null;
 }
 
 const pictureUrl = (taskId: string, files: CtfTestData["output_files"], suffix: string): string | null => {
@@ -20,27 +22,10 @@ const pictureUrl = (taskId: string, files: CtfTestData["output_files"], suffix: 
     return name ? `${settings.ConfigData.SERVER_API_URL}/web/test-output/${taskId}/${encodeURIComponent(name)}` : null;
 };
 
-/** The plugin's values, in the units the CTF tab shows (as /web/ctf-info converts them). */
-const ctfValues = (data: CtfTestData): CtfData | null => {
-    try {
-        const ctf = data.meta_data?.find((m) => m.key === "CTF");
-        if (!ctf) return null;
-        const v = JSON.parse(ctf.value);
-        return {
-            defocus1: Number(v.defocus1) * 1e6,
-            defocus2: Number(v.defocus2) * 1e6,
-            angleAstigmatism: (Number(v.angle_astigmatism) * 180) / Math.PI,
-            resolution: v.resolution_50_percent != null ? Number(v.resolution_50_percent) : null,
-        };
-    } catch {
-        return null;
-    }
-};
-
 /** A single-file CTF test's results, laid out as the CTF tab. */
 export const CtfTestResult = ({ taskId, data }: { taskId: string; data: CtfTestData }) => {
     const failed = (data.code ?? 200) >= 400;
-    const values = ctfValues(data);
+    const values = data.ctf ?? null;
     const powerspec = useAuthenticatedImage(pictureUrl(taskId, data.output_files, "-powerspec.jpg"));
     const plots = useAuthenticatedImage(pictureUrl(taskId, data.output_files, "-plots.png"));
     const top = useRef<HTMLDivElement>(null);

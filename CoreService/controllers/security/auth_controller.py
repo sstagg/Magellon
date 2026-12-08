@@ -402,6 +402,8 @@ async def setup_security_system(
             logger.info(f"User '{request.username}' already exists (ID: {existing_user.oid})")
             user = existing_user
         else:
+            from core.password_policy import check_password
+            check_password(request.password)
             # Import hash_password from sys_sec_user_controller
             from controllers.security.sys_sec_user_controller import hash_password
             from models.pydantic_models import SysSecUserCreateDto
@@ -502,3 +504,10 @@ async def setup_security_system(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Error setting up security system: {str(e)}"
         )
+
+
+@router.get("/password-policy")
+async def password_policy():
+    """The password rule, for the forms to show (the routes enforce it)."""
+    from core.password_policy import DESCRIPTION, MIN_LENGTH
+    return {"description": DESCRIPTION, "min_length": MIN_LENGTH}

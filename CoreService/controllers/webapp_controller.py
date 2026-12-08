@@ -445,22 +445,9 @@ def get_image_ctf_data_route(
         raise HTTPException(status_code=500, detail="Invalid CTF data format")
 
 
-    # Defocus1 and Defocus2: Multiply by 10^6 and add units of μm
-    defocus1 = round(float(ctf_data.get('defocus1', 0)) * 1e6, 2) if 'defocus1' in ctf_data else None
-    defocus2 = round(float(ctf_data.get('defocus2', 0)) * 1e6, 2) if 'defocus2' in ctf_data else None
-    angle_astigmatism = round(math.degrees(float(ctf_data.get('angle_astigmatism', 0))), 2) if 'angle_astigmatism' in ctf_data else None
-    resolution = round(float(ctf_data.get('resolution_50_percent', 0)), 2) if 'resolution_50_percent' in ctf_data else None
-
-    result = {
-        "filename": db_image.name,
-        "defocus1": defocus1,
-        "defocus2": defocus2,
-        "angleAstigmatism": angle_astigmatism,
-        "resolution": resolution
-    }
-
-
-    return result
+    # Units, derived values and good-range marks are worked out in one place.
+    from services.ctf_summary import ctf_summary
+    return {"filename": db_image.name, **ctf_summary(ctf_data)}
 
 
 @webapp_router.get('/ctf_image')

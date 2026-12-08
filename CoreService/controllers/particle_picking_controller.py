@@ -35,7 +35,7 @@ from statistics import median
 from typing import Any, Dict, List, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from sqlalchemy.orm import Session
 
@@ -1765,3 +1765,25 @@ async def sam2_click_pick(req: Sam2ClickRequest) -> Sam2ClickResult:
 
 
 __all__ = ["particle_picking_router"]
+
+
+# ---------------------------------------------------------------------------
+# Plugin test bench: starting values and pixel sizes (services/test_bench_presets.py)
+# ---------------------------------------------------------------------------
+
+@particle_picking_router.get("/test-bench/defaults")
+async def test_bench_defaults(plugin_id: str, user_id: UUID = Depends(get_current_user_id)):
+    """Starting values for a plugin's test form ({} when there are none)."""
+    from services.test_bench_presets import defaults_for
+    return defaults_for(plugin_id)
+
+
+@particle_picking_router.get("/test-bench/pixel-size")
+async def test_bench_pixel_size(kind: str = Query(..., pattern="^(image|template)$"),
+                                paths: List[str] = Query(...), user_id: UUID = Depends(get_current_user_id)):
+    """Å per pixel of a chosen test image, or of the chosen templates (null when unknown)."""
+    from core.paths import from_canonical_gpfs_path
+    from services.test_bench_presets import image_pixel_size, template_pixel_size
+    local = [from_canonical_gpfs_path(p) for p in paths]
+    size = image_pixel_size(local[0]) if kind == "image" else template_pixel_size(local)
+    return {"pixel_size": size}

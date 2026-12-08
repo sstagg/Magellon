@@ -478,12 +478,17 @@ export interface UpgradeCandidate {
     sha256?: string | null;
     size_bytes?: number | null;
     published_at?: string | null;
+    /** From the backend: newer than the installed version. */
+    newer?: boolean;
 }
 
 export interface UpgradeListResponse {
     plugin_id: string;
     current_version?: string | null;
+    /** Newest first, ordered by the backend. */
     candidates: UpgradeCandidate[];
+    /** The newest version newer than the installed one, else the newest. */
+    recommended_version?: string | null;
 }
 
 export interface UpgradeFromHubRequest {

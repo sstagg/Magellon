@@ -40,7 +40,6 @@ type StepDef = {
     label: string;
     icon: ReactNode;
     color: "primary" | "secondary" | "info" | "warning";
-    weight: number;          // contribution to weighted overall progress
     pluginCategory?: string; // when set, render the completion sub-bar from
                              // summary.by_category[pluginCategory]
 };
@@ -49,10 +48,10 @@ type StepDef = {
 // Other importers that emit the same `import_progress` shape will reuse them;
 // custom step sets can be passed via the `steps` prop.
 export const DEFAULT_IMPORT_STEPS: StepDef[] = [
-    { key: "png",       label: "PNG Conversion",   icon: <ImageIcon fontSize="small" />,    color: "primary",   weight: 1 },
-    { key: "fft",       label: "FFT Computation",  icon: <BarChartIcon fontSize="small" />, color: "info",      weight: 1 },
-    { key: "ctf",       label: "CTF Estimation",   icon: <BlurOnIcon fontSize="small" />,   color: "secondary", weight: 2, pluginCategory: "ctf" },
-    { key: "motioncor", label: "Motion Correction",icon: <VideocamIcon fontSize="small" />, color: "warning",   weight: 7, pluginCategory: "motioncor" },
+    { key: "png",       label: "PNG Conversion",   icon: <ImageIcon fontSize="small" />,    color: "primary" },
+    { key: "fft",       label: "FFT Computation",  icon: <BarChartIcon fontSize="small" />, color: "info" },
+    { key: "ctf",       label: "CTF Estimation",   icon: <BlurOnIcon fontSize="small" />,   color: "secondary", pluginCategory: "ctf" },
+    { key: "motioncor", label: "Motion Correction",icon: <VideocamIcon fontSize="small" />, color: "warning", pluginCategory: "motioncor" },
 ];
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -210,22 +209,8 @@ export const ImportProgressDialog = ({
     steps = DEFAULT_IMPORT_STEPS,
 }: ImportProgressDialogProps) => {
 
-    // Weighted-overall: each step contributes weight × (done / total). Steps
-    // with no total (e.g. an importer that doesn't emit MotionCor counts)
-    // contribute zero on both sides — they don't drag the bar.
-    const overallWorkTotal = steps.reduce(
-        (acc, s) => acc + s.weight * (stepTotals?.[s.key] ?? 0), 0,
-    );
-    const overallWorkDone = steps.reduce(
-        (acc, s) => acc + s.weight * (stepCounts?.[s.key] ?? 0), 0,
-    );
-    // Fallback when no step counts are emitted: use task-level terminal/total.
-    const fallbackPct = summary && summary.total_tasks > 0
-        ? Math.round((summary.terminal_tasks / summary.total_tasks) * 100)
-        : 0;
-    const overallPct = overallWorkTotal > 0
-        ? Math.min(100, Math.round((overallWorkDone / overallWorkTotal) * 100))
-        : fallbackPct;
+    // Overall progress is worked out by the backend (step weights live there).
+    const overallPct = summary?.overall_percent ?? 0;
     const overallImages = summary?.total_tasks ?? 0;
     const queuePosition = summary?.derived_status === "queued" ? summary.queue_position ?? null : null;
     const isQueued = queuePosition !== null;
@@ -293,7 +278,7 @@ export const ImportProgressDialog = ({
 
                     {status === "success" && !!summary?.problems?.length && (
                         <Alert severity="warning">
-                            Import completed, but {summary.totals.failed ?? summary.problems.reduce((n, p) => n + p.count, 0)}{" "}
+                            Import completed, but {summary.problem_count ?? 0}{" "}
                             of {summary.total_tasks} tasks had problems:
                             <Box component="ul" sx={{ m: 0, mt: 0.5, pl: 2.5 }}>
                                 {summary.problems.slice(0, 5).map((p) => (
@@ -349,11 +334,7 @@ export const ImportProgressDialog = ({
                         <Box>
                             <Stack direction="row" sx={{ mb: 0.5, justifyContent: "space-between" }}>
                                 <Tooltip
-                                    title={
-                                        overallWorkTotal > 0
-                                            ? `Weighted by step cost: ${steps.map(s => `${s.label} ×${s.weight}`).join(", ")}`
-                                            : "Fallback: completed tasks / total tasks (importer does not emit per-step counters)"
-                                    }
+                                    title="Weighted by how long each step takes (Motion Correction counts most)"
                                     placement="top"
                                 >
                                     <Typography variant="caption" color="text.secondary" sx={{ cursor: "help" }}>
@@ -365,7 +346,7 @@ export const ImportProgressDialog = ({
                                 </Typography>
                             </Stack>
                             <LinearProgress
-                                variant={overallWorkTotal > 0 || (summary?.total_tasks ?? 0) > 0 ? "determinate" : "indeterminate"}
+                                variant={summary?.overall_percent != null || (summary?.total_tasks ?? 0) > 0 ? "determinate" : "indeterminate"}
                                 value={overallPct}
                                 sx={{ height: 8, borderRadius: 4 }}
                                 color={status === "success" ? "success" : "primary"}

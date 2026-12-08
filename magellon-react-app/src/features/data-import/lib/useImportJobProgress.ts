@@ -62,43 +62,12 @@ export type ImportSummary = {
     step_totals?: StepCounts;
     /** Per plugin step: results back (ok), failures and the commonest reason. */
     step_results?: { step: string; total: number; ok: number; failed: number; reason?: string | null }[];
+    /** Worked out by the backend: overall and task progress (%), problems, time left. */
+    overall_percent?: number;
+    task_percent?: number;
+    problem_count?: number;
+    eta_seconds?: number | null;
 };
-
-// Remaining-time estimate: completion rate over a sliding window, smoothed so
-// the number settles instead of jumping with every poll.
-const ETA_WINDOW_MS = 3 * 60 * 1000;
-const ETA_SMOOTHING = 0.3;
-type ProgressSample = { t: number; done: number };
-type EtaState = { samples: ProgressSample[]; rate: number | null };  // rate: tasks per ms
-
-const newEtaState = (): EtaState => ({ samples: [], rate: null });
-
-/** Record this poll's progress and return the estimated ms remaining (or null). */
-function estimateRemaining(state: EtaState, next: ImportSummary, now = Date.now()): number | null {
-    const done = next.terminal_tasks;
-    const remaining = next.total_tasks - done;
-    const { samples } = state;
-    const last = samples[samples.length - 1];
-    if (!last || last.done !== done || now - last.t > 30000) samples.push({ t: now, done });
-    while (samples.length > 2 && now - samples[0].t > ETA_WINDOW_MS) samples.shift();
-    if (remaining <= 0 || done <= 0) return null;
-
-    // Recent rate across the window; before there's history, fall back to the
-    // average since the job was created (server time, UTC).
-    let rate: number | null = null;
-    const first = samples[0];
-    if (samples.length >= 2 && done > first.done && now > first.t) {
-        rate = (done - first.done) / (now - first.t);
-    } else if (next.created_at) {
-        const iso = /[zZ]|[+-]\d\d:?\d\d$/.test(next.created_at) ? next.created_at : `${next.created_at}Z`;
-        const created = Date.parse(iso);
-        if (!Number.isNaN(created) && now > created) rate = done / (now - created);
-    }
-    if (rate && rate > 0) {
-        state.rate = state.rate === null ? rate : ETA_SMOOTHING * rate + (1 - ETA_SMOOTHING) * state.rate;
-    }
-    return state.rate ? remaining / state.rate : null;
-}
 
 const TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled"]);
 
@@ -157,7 +126,6 @@ export function useImportJobProgress(jobNamePrefix = "Import:"): UseImportJobPro
     const [etaMs, setEtaMs] = useState<number | null>(null);
     const [minimized, setMinimized] = useState(false);
     const [connectionIssue, setConnectionIssue] = useState(false);
-    const etaStateRef = useRef<EtaState>(newEtaState());
     const { emit: socketEmit, on: socketOn, connected: socketConnected } = useSocket();
     const statusRef = useRef(status);
     const jobIdRef = useRef(jobId);
@@ -181,7 +149,8 @@ export function useImportJobProgress(jobNamePrefix = "Import:"): UseImportJobPro
                 }
             } else {
                 setStatus("running");
-                setEtaMs(estimateRemaining(etaStateRef.current, next));
+                // Time left is estimated by the backend (services/import_progress_math.py).
+                setEtaMs(next.eta_seconds != null ? next.eta_seconds * 1000 : null);
             }
         } catch (err: unknown) {
             const axiosError = err as AxiosError<{ detail?: string }>;
@@ -225,7 +194,6 @@ export function useImportJobProgress(jobNamePrefix = "Import:"): UseImportJobPro
                 setStepCounts(null);
                 setStepTotals(null);
                 setElapsedMs(0);
-                etaStateRef.current = newEtaState();
                 setEtaMs(null);
             }
         };
@@ -310,7 +278,6 @@ export function useImportJobProgress(jobNamePrefix = "Import:"): UseImportJobPro
         setStepCounts(null);
         setStepTotals(null);
         setElapsedMs(0);
-        etaStateRef.current = newEtaState();
         setEtaMs(null);
     }, []);
 
@@ -324,7 +291,6 @@ export function useImportJobProgress(jobNamePrefix = "Import:"): UseImportJobPro
         setStepCounts(null);
         setStepTotals(null);
         setElapsedMs(0);
-        etaStateRef.current = newEtaState();
         setEtaMs(null);
     }, []);
 

@@ -1,4 +1,5 @@
 import json
+import re
 import os
 from PIL import Image
 from core.exceptions import EntityNotFoundError, FileProcessingError
@@ -107,3 +108,28 @@ def create_atlas_picture(session_name, image_info, final_width, final_height, ba
         return html_code,save_path
     except Exception as e:
         raise FileProcessingError(f"Error creating atlas picture: {str(e)}")
+
+
+ATLAS_SIZE = 1600   # atlas pictures are this many pixels square (create_atlas_images)
+_GRID_NUMBER = re.compile(r"(\d+)gr")
+
+
+def atlas_tiles(meta: str) -> list:
+    """An atlas's image map (the meta saved with it) as tiles ready to draw:
+    position and size as fractions of the picture, the image, and its grid number."""
+    try:
+        areas = json.loads(meta or "{}").get("areas") or []
+    except (ValueError, AttributeError):
+        return []
+    tiles = []
+    for area in areas:
+        try:
+            x, y, w, h = (float(v) / ATLAS_SIZE for v in str(area.get("coords", "")).split())
+        except ValueError:
+            continue
+        name = area.get("data-name") or area.get("alt") or ""
+        grid = _GRID_NUMBER.search(name)
+        tiles.append({"x": x, "y": y, "width": w, "height": h, "name": name,
+                      "id": str(area.get("data-id")) if area.get("data-id") is not None else None,
+                      "grid": int(grid.group(1)) if grid else None})
+    return tiles

@@ -207,10 +207,11 @@ export const LeginonImportComponent = () => {
             formData.append('magellon_project_name', data.magellon_project_name);
             formData.append('magellon_session_name', data.magellon_session_name.trim());
             formData.append('session_name', data.session_name.trim());
-            formData.append('images_directory', toServerPath(data.images_directory));
-            formData.append('frames_directory', toServerPath(data.frames_directory));
-            if (!gainsFile && toRelativePath(data.gain_path)) {
-                formData.append('gain_path', toServerPath(data.gain_path));
+            // Sent as typed: the backend works out the folder below the GPFS root.
+            formData.append('images_directory', data.images_directory);
+            formData.append('frames_directory', data.frames_directory);
+            if (!gainsFile && data.gain_path.trim()) {
+                formData.append('gain_path', data.gain_path);
             }
             formData.append('if_do_subtasks', String(data.if_do_subtasks));
             formData.append('copy_images', String(data.copy_images));

@@ -24,6 +24,7 @@ import {
 
 import { userApiService } from '../../auth/api/userApi.ts';
 import { apiErrorMessage } from '../../../shared/api/apiError.ts';
+import { usePasswordPolicy } from '../../auth/api/usePasswordPolicy.ts';
 
 interface ChangePasswordDialogProps {
   open: boolean;
@@ -42,6 +43,7 @@ export default function ChangePasswordDialog({
   onClose,
   onSuccess,
 }: ChangePasswordDialogProps) {
+  const passwordRule = usePasswordPolicy();
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -64,25 +66,6 @@ export default function ChangePasswordDialog({
     onClose();
   };
 
-  const validatePassword = (password: string): string | null => {
-    if (password.length < 8) {
-      return 'Password must be at least 8 characters long';
-    }
-    if (!/[A-Z]/.test(password)) {
-      return 'Password must contain at least one uppercase letter';
-    }
-    if (!/[a-z]/.test(password)) {
-      return 'Password must contain at least one lowercase letter';
-    }
-    if (!/[0-9]/.test(password)) {
-      return 'Password must contain at least one number';
-    }
-    if (!/[!@#$%^&*(),.?":{}|<>]/.test(password)) {
-      return 'Password must contain at least one special character';
-    }
-    return null;
-  };
-
   const handleSubmit = async () => {
     setError('');
 
@@ -99,12 +82,6 @@ export default function ChangePasswordDialog({
 
     if (newPassword !== confirmPassword) {
       setError('Passwords do not match');
-      return;
-    }
-
-    const passwordError = validatePassword(newPassword);
-    if (passwordError) {
-      setError(passwordError);
       return;
     }
 
@@ -200,7 +177,7 @@ export default function ChangePasswordDialog({
             onChange={(e) => setNewPassword(e.target.value)}
             sx={{ mb: 2 }}
             required
-            helperText="Min 8 characters, 1 uppercase, 1 lowercase, 1 number, 1 special character"
+            helperText={passwordRule}
             slotProps={{
               input: {
                 endAdornment: (

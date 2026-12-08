@@ -62,7 +62,10 @@ export function useUpdateParticlePicking() {
 }
 
 /** [rows, cols] of the full image: the space picks are measured in. */
-export async function fetchImageShape(imageOid: string): Promise<[number, number]> {
+/** The image's real size, and the circle sizes for drawing its picks (from the backend). */
+export interface ImageShapeInfo { image_shape: [number, number]; default_radius: number; max_radius: number }
+
+export async function fetchImageShape(imageOid: string): Promise<ImageShapeInfo> {
     const response = await apiClient.get(`/web/image-shape/${imageOid}`);
-    return response.data.image_shape;
+    return response.data;
 }

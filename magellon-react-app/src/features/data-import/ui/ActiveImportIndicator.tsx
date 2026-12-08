@@ -36,14 +36,12 @@ const ImportChip = ({ jobId, onDismiss }: { jobId: string; onDismiss: () => void
     // "EPU Import: epudata1" → "epudata1"
     const name = summary?.name?.replace(/^.*Import:\s*/i, '') || progress.sessionName || 'Import';
     const queuePosition = summary?.derived_status === 'queued' ? summary.queue_position ?? null : null;
-    const pct = summary && summary.total_tasks > 0
-        ? Math.round((summary.terminal_tasks / summary.total_tasks) * 100)
-        : null;
+    const pct = summary && summary.total_tasks > 0 ? summary.task_percent ?? null : null;
 
     let label: string;
     let icon: ReactElement;
     let color: 'default' | 'success' | 'warning' | 'error' = 'default';
-    const problemCount = summary?.problems?.reduce((n, p) => n + p.count, 0) ?? 0;
+    const problemCount = summary?.problem_count ?? 0;
     if (status === 'success' && problemCount > 0) {
         label = `Imported ${name} · ${problemCount} ${problemCount === 1 ? 'problem' : 'problems'}`;
         icon = <WarningIcon fontSize="small" />;

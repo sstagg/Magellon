@@ -134,6 +134,40 @@ def read_images_from_mrc(file_path: str, start_idx: int, count: int) -> ImageRes
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+def _readable_mrc(file_path: str) -> str:
+    """An MRC file under GPFS, Magellon's home or the jobs folder; anything
+    else is refused."""
+    from config import MAGELLON_GPFS_DIR, MAGELLON_HOME_DIR
+    from core.paths import from_canonical_gpfs_path
+    path = os.path.realpath(from_canonical_gpfs_path(file_path))
+    roots = [os.path.realpath(r) for r in (MAGELLON_GPFS_DIR, MAGELLON_HOME_DIR, MAGELLON_JOBS_DIR) if r]
+    if not path.lower().endswith((".mrc", ".mrcs")) or not any(path == r or path.startswith(r + os.sep) for r in roots):
+        raise HTTPException(status_code=403, detail="Only MRC files in the data folders can be shown")
+    if not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail="File not found")
+    return path
+
+
+@motioncor_router.get("/mrc/info")
+async def mrc_file_info(file_path: str, user_id: UUID = Depends(get_current_user_id)):
+    """How many slices an MRC file has, and their size."""
+    from services.mrc_preview import mrc_info
+    return mrc_info(_readable_mrc(file_path))
+
+
+@motioncor_router.get("/mrc/slice.png")
+async def mrc_slice_picture(file_path: str, index: int = 0, brightness: float = Query(50, ge=0, le=200),
+                            contrast: float = Query(50, ge=0, le=200), max_size: int = Query(1024, ge=16, le=4096),
+                            user_id: UUID = Depends(get_current_user_id)):
+    """One slice of an MRC file as a PNG, with brightness and contrast applied here."""
+    from services.mrc_preview import mrc_slice_png
+    try:
+        png = mrc_slice_png(_readable_mrc(file_path), index, brightness, contrast, max_size)
+    except IndexError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return StreamingResponse(io.BytesIO(png), media_type="image/png")
+
+
 @motioncor_router.get("/mrc/")
 async def get_images(
     file_path: str,
@@ -529,6 +563,22 @@ async def _save_test_upload(upload: UploadFile, task_id) -> Path:
 
 _TEST_OUTPUT_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
                       ".txt": "text/plain", ".mrc": "application/octet-stream"}
+
+
+@motioncor_router.get("/test-output/{task_id}/{filename}/preview.png")
+async def test_output_preview(task_id: str, filename: str, user_id: UUID = Depends(get_current_user_id)):
+    """A test task's MRC output as a PNG picture of its first slice."""
+    from services.mrc_preview import mrc_slice_png
+    try:
+        uuid.UUID(task_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid task id")
+    if "/" in filename or "\\" in filename or not filename.lower().endswith((".mrc", ".mrcs")):
+        raise HTTPException(status_code=403, detail="Only MRC outputs have a preview")
+    path = os.path.join(MAGELLON_JOBS_DIR, task_id, filename)
+    if not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail="File not found (outputs are removed by the nightly clean-up)")
+    return StreamingResponse(io.BytesIO(mrc_slice_png(path)), media_type="image/png")
 
 
 @motioncor_router.get("/test-output/{task_id}/{filename}")

@@ -600,15 +600,17 @@ class UpgradeCandidate(BaseModel):
     sha256: Optional[str] = None
     size_bytes: Optional[int] = None
     published_at: Optional[str] = None
+    newer: bool = False          # newer than the installed version
 
 
 class UpgradeListResponse(BaseModel):
     plugin_id: str
     current_version: Optional[str] = None
     candidates: list[UpgradeCandidate]
-    """Hub-published versions for this plugin. Includes the currently
-    installed version (if any) so the UI can render it for reference;
-    the React dialog filters/sorts client-side."""
+    """Hub-published versions for this plugin, newest first. Includes the
+    currently installed version (if any) so the UI can show it."""
+    recommended_version: Optional[str] = None
+    """The newest version newer than the installed one, else the newest."""
 
 
 def _read_installed_version_for(
@@ -671,11 +673,26 @@ def list_plugin_upgrades(
             published_at=entry.get("published_at"),
         ))
 
+    current = _read_installed_version_for(manager, plugin_id)
+    candidates.sort(key=lambda c: _version_key(c.version), reverse=True)
+    for c in candidates:
+        c.newer = current is None or _version_key(c.version) > _version_key(current)
+    recommended = next((c.version for c in candidates if c.newer), candidates[0].version if candidates else None)
     return UpgradeListResponse(
         plugin_id=plugin_id,
-        current_version=_read_installed_version_for(manager, plugin_id),
+        current_version=current,
         candidates=candidates,
+        recommended_version=recommended,
     )
+
+
+def _version_key(version: str):
+    """Order versions properly (1.10 after 1.9); unparsable ones sort first."""
+    from packaging.version import InvalidVersion, Version
+    try:
+        return (1, Version(version))
+    except (InvalidVersion, TypeError):
+        return (0, Version("0"))
 
 
 # ---------------------------------------------------------------------------

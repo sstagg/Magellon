@@ -58,6 +58,19 @@ def _keep_run_logs(output_files: list) -> Optional[str]:
     return command
 
 
+def _ctf_values(result: dict) -> Optional[dict]:
+    """A CTF test's values as the CTF tab shows them (None for MotionCor)."""
+    from services.ctf_summary import ctf_summary
+    for item in result.get("meta_data") or []:
+        if isinstance(item, dict) and item.get("key") == "CTF":
+            try:
+                value = item.get("value")
+                return ctf_summary(json.loads(value) if isinstance(value, str) else value)
+            except (ValueError, TypeError):
+                return None
+    return None
+
+
 def process_result_message(ch, method, properties, body):
     """Keep the result's run log, broadcast the result to the task's WebSocket
     clients, then ack."""
@@ -68,6 +81,7 @@ def process_result_message(ch, method, properties, body):
         output_files = result_dict.get("output_files") or []
         logger.info("Test result for task %s: %d output file(s)", task_id, len(output_files))
         result_dict["run_command"] = _keep_run_logs(output_files)
+        result_dict["ctf"] = _ctf_values(result_dict)
         _broadcast(task_id, {
             "type": "result",
             "task_id": task_id,

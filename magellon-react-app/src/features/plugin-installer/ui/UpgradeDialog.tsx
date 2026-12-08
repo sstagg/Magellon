@@ -66,28 +66,6 @@ const errText = (err: unknown): string => {
     return 'Operation failed.';
 };
 
-function compareSemver(a: string, b: string): number {
-    // Naive but sufficient for the catalog — split on dots, compare
-    // numerically with non-numeric segments falling back to string
-    // compare so "1.0.0" < "1.0.0-rc1".
-    const pa = a.split('.');
-    const pb = b.split('.');
-    const n = Math.max(pa.length, pb.length);
-    for (let i = 0; i < n; i++) {
-        const av = pa[i] ?? '';
-        const bv = pb[i] ?? '';
-        const an = Number(av);
-        const bn = Number(bv);
-        if (!Number.isNaN(an) && !Number.isNaN(bn)) {
-            if (an !== bn) return an - bn;
-        } else {
-            const cmp = av.localeCompare(bv);
-            if (cmp !== 0) return cmp;
-        }
-    }
-    return 0;
-}
-
 export const UpgradeDialog: React.FC<UpgradeDialogProps> = ({
     open, onClose, pluginId, suggestedVersion,
 }) => {
@@ -99,14 +77,8 @@ export const UpgradeDialog: React.FC<UpgradeDialogProps> = ({
     const [error, setError] = useState<string | null>(null);
     const [result, setResult] = useState<InstallFromHubResponse | null>(null);
 
-    // Sort candidates newest-first for the picker; default to the
-    // suggested version if it's in the list, otherwise the newest.
-    const sortedCandidates = useMemo<UpgradeCandidate[]>(() => {
-        if (!upgrades.data) return [];
-        return [...upgrades.data.candidates].sort(
-            (a, b) => compareSemver(b.version, a.version),
-        );
-    }, [upgrades.data]);
+    // The backend orders the versions newest first and suggests one.
+    const sortedCandidates = useMemo<UpgradeCandidate[]>(() => upgrades.data?.candidates ?? [], [upgrades.data]);
 
     const currentVersion = upgrades.data?.current_version ?? null;
 
@@ -115,12 +87,7 @@ export const UpgradeDialog: React.FC<UpgradeDialogProps> = ({
         const preferred = suggestedVersion && sortedCandidates.find(
             (c) => c.version === suggestedVersion,
         );
-        const choice = preferred ?? sortedCandidates.find(
-            // Default to the newest version that's strictly newer than
-            // the current install. Fall back to absolute newest when
-            // the operator's running on an off-catalog version.
-            (c) => !currentVersion || compareSemver(c.version, currentVersion) > 0,
-        );
+        const choice = preferred ?? sortedCandidates.find((c) => c.version === upgrades.data?.recommended_version);
         if (choice) setSelectedVersion(choice.version);
         else setSelectedVersion(sortedCandidates[0].version);
     }, [open, sortedCandidates, currentVersion, suggestedVersion]);
@@ -136,7 +103,7 @@ export const UpgradeDialog: React.FC<UpgradeDialogProps> = ({
     const chosen = sortedCandidates.find((c) => c.version === selectedVersion);
     const isDowngrade =
         !!currentVersion && !!chosen &&
-        compareSemver(chosen.version, currentVersion) < 0;
+        !chosen.newer && chosen.version !== currentVersion;
     const isSameVersion =
         !!currentVersion && chosen?.version === currentVersion;
 

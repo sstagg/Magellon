@@ -871,26 +871,27 @@ def process_image_job(
 
     # Data folder (or, for older clients, a frames folder) as the backend
     # sees it; a folder that doesn't exist is rejected before queuing.
-    from controllers.import_controller import _resolve_gpfs_path
+    from controllers.import_controller import gpfs_path_from_input
+    images_directory = gpfs_path_from_input(images_directory)
+    frames_directory = gpfs_path_from_input(frames_directory)
+    gain_path = gpfs_path_from_input(gain_path)
+    data_directory = gpfs_path_from_input(data_directory)
     if images_directory:
         # Images and movies in separate folders, and the gain file as a path
         # or uploaded: all three are required.
-        if not (frames_directory or "").strip():
+        if not frames_directory:
             raise HTTPException(status_code=422, detail="Choose the session's frames folder.")
-        if not ((gain_path or "").strip() or gains_file):
+        if not (gain_path or gains_file):
             raise HTTPException(status_code=422, detail="Give the gain file's path, or upload it.")
-        images_directory = _resolve_gpfs_path(images_directory.strip())
         if not os.path.isdir(images_directory):
             raise HTTPException(status_code=404, detail=f"Images folder not found: {images_directory}")
-        frames_directory = _resolve_gpfs_path(frames_directory.strip())
         if not os.path.isdir(frames_directory):
             raise HTTPException(status_code=404, detail=f"Frames folder not found: {frames_directory}")
-        gain_path = None if gains_file else _resolve_gpfs_path(gain_path.strip())
+        gain_path = None if gains_file else gain_path
         if gain_path and not os.path.isfile(gain_path):
             raise HTTPException(status_code=404, detail=f"Gain file not found: {gain_path}")
         data_directory = None
     elif data_directory:
-        data_directory = _resolve_gpfs_path(data_directory.strip())
         if not os.path.isdir(data_directory):
             raise HTTPException(status_code=404, detail=f"Data folder not found: {data_directory}")
         # The folder must hold original/ (images), frames/ (movies) and

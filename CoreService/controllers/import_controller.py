@@ -1,5 +1,7 @@
 import os
+import re
 import logging
+from typing import Optional
 import uuid
 from uuid import UUID
 
@@ -54,6 +56,28 @@ def _resolve_gpfs_path(path: str) -> str:
             suffix = normalized.removeprefix("/gpfs").lstrip("/")
             return os.path.normpath(os.path.join(gpfs_root, suffix))
     return path
+
+
+def gpfs_path_from_input(text: Optional[str]) -> str:
+    """A folder or file the user typed (or chose) below the GPFS root, as this
+    container sees it; '' when nothing is left. Accepts the host's root
+    (e.g. /gpfs/research/stagg/...), /gpfs/..., or a path below the root, and
+    tidies backslashes, doubled slashes and spaces around slashes (spaces
+    inside a folder name are kept). Refuses a path that leaves the root."""
+    path = (text or "").strip().replace("\\", "/")
+    path = re.sub(r"\s*/\s*", "/", path)
+    path = re.sub(r"/{2,}", "/", path)
+    host_root = (os.environ.get("GPFS_PATH") or "/gpfs").rstrip("/")
+    for root in (host_root, "/gpfs", host_root.lstrip("/"), "gpfs"):
+        if root and (path == root or path.startswith(root + "/")):
+            path = path[len(root):]
+            break
+    relative = path.strip("/")
+    if not relative:
+        return ""
+    if os.path.normpath(relative).split("/")[0] == "..":
+        raise HTTPException(status_code=422, detail=f"Not a folder below the GPFS root: {text}")
+    return _resolve_gpfs_path("/gpfs/" + relative)
 
 
 def _run_magellon_import(
@@ -600,11 +624,18 @@ def get_job_summary(
             from collections import Counter
             grouped = Counter((f.get("step"), f.get("reason")) for f in processed["failed_tasks"].values())
             problems = [{"step": st, "reason": rs, "count": n} for (st, rs), n in grouped.most_common()]
+        from services.import_progress_math import overall_percent, problem_count, seconds_left
+        step_info = _latest_step_counts(job_id)
         return {
             "job_id": job_id,
             "name": job.name,
             "status": job_status,
             "derived_status": derived_status,
+            # Worked out here for the progress window (services/import_progress_math.py).
+            "overall_percent": overall_percent(step_info.get("step_counts"), step_info.get("step_totals"), terminal, total),
+            "task_percent": round(terminal / total * 100) if total > 0 else 0,
+            "problem_count": problem_count(problems or [], totals),
+            "eta_seconds": seconds_left(job_id, terminal, total, job.created_date) if derived_status == "running" else None,
             "error": processed.get("error"),
             "warning": processed.get("warning"),
             "problems": problems or [],
@@ -614,7 +645,7 @@ def get_job_summary(
             "totals": totals,
             "by_category": by_category,
             "created_at": job.created_date.isoformat() if job.created_date else None,
-            **_latest_step_counts(job_id),
+            **step_info,
             "step_results": _step_results(db_session, job_id),
         }
 

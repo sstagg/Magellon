@@ -33,7 +33,7 @@ import { usePreviewState } from '../model/usePreviewState.ts';
 import { useTestImagePicker } from '../model/useTestImagePicker.ts';
 import { formatSubmitError, parseFieldErrors } from '../model/formErrors.ts';
 import { buildDefaults, findImagePathField, findTemplatePathsField } from '../model/schemaFields.ts';
-import { pluginTestDefaultsFor } from '../model/pluginPresets.ts';
+import { fetchTestDefaults } from '../model/pluginPresets.ts';
 import { settings } from '../../../shared/config/settings.ts';
 import { useAuth } from '../../auth/model/AuthContext.tsx';
 
@@ -134,7 +134,10 @@ export const PluginRunner: React.FC<PluginRunnerProps> = ({ plugin }) => {
 
     React.useEffect(() => {
         if (schema && Object.keys(values).length === 0) {
-            setValues({ ...defaults, ...pluginTestDefaultsFor(plugin.plugin_id) });
+            setValues({ ...defaults });
+            fetchTestDefaults(plugin.plugin_id).then((preset) => {
+                if (Object.keys(preset).length) setValues((prev) => ({ ...prev, ...preset }));
+            });
         }
     }, [schema]); // eslint-disable-line react-hooks/exhaustive-deps
 

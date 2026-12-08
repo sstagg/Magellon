@@ -468,7 +468,7 @@ export const AtlasSection: React.FC<AtlasSectionProps> = ({
                                     }}
                                 >
                                     <AtlasViewer
-                                        imageMapJson={currentAtlas.meta}
+                                        tiles={currentAtlas.tiles ?? []}
                                         finalWidth={isMobile ? 280 : 500}
                                         finalHeight={isMobile ? 180 : 280}
                                         name={currentAtlas.name}

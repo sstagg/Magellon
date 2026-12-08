@@ -71,6 +71,7 @@ import {
     Settings
 } from 'lucide-react';
 import magellonLogo from "../../assets/images/magellon-logo.svg";
+import { useDrawerOpen } from '../../shared/lib/useDrawerOpen.ts';
 
 const DRAWER_WIDTH = 240;
 
@@ -114,27 +115,7 @@ const AboutPage: React.FC = () => {
 
     const [selectedFeatureCategory, setSelectedFeatureCategory] = useState<string>('all');
 
-    // Track drawer state from localStorage to adjust layout
-    const [isDrawerOpen, setIsDrawerOpen] = useState(() => {
-        const savedState = localStorage.getItem('drawerOpen');
-        return savedState ? JSON.parse(savedState) : false;
-    });
-
-    // Listen for drawer state changes
-    useEffect(() => {
-        const handleStorageChange = () => {
-            const savedState = localStorage.getItem('drawerOpen');
-            setIsDrawerOpen(savedState ? JSON.parse(savedState) : false);
-        };
-
-        window.addEventListener('storage', handleStorageChange);
-        const interval = setInterval(handleStorageChange, 100);
-
-        return () => {
-            window.removeEventListener('storage', handleStorageChange);
-            clearInterval(interval);
-        };
-    }, []);
+    const isDrawerOpen = useDrawerOpen();
 
     // Calculate left margin based on drawer state
     const leftMargin = isDrawerOpen ? DRAWER_WIDTH : 0;

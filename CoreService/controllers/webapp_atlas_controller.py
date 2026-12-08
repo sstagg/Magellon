@@ -51,7 +51,9 @@ async def get_session_atlases(
         raise HTTPException(status_code=403, detail="Access denied to this session")
 
     try:
-        return db_session.query(Atlas).filter(Atlas.session_id == msession.oid).all()
+        from services.atlas import atlas_tiles
+        return [AtlasDto(oid=a.oid, name=a.name, meta=a.meta, tiles=atlas_tiles(a.meta))
+                for a in db_session.query(Atlas).filter(Atlas.session_id == msession.oid).all()]
     # session_id_binary = msession.Oid.bytes
     except AttributeError:
         return {"error": "Invalid session ID"}

@@ -17,6 +17,7 @@ type Preview = {
     images: number; with_ctf: number; with_picks: number; particles: number; overview: number;
     skipped: Record<string, number>; steps?: Partial<Record<Step, StepState>>;
     picking_job?: string | null;   // a picking batch still going in this session
+    stack_bytes?: number;          // space the particle stacks need
 };
 type RunJob = {
     job_id: string; status: string; progress: number; error?: string | null;
@@ -139,18 +140,17 @@ export const SessionExportComponent = () => {
     const wantStacks = parts.particles && !noPicks;
     const needCtf = parts.ctf || wantStacks;
     const needPicks = (parts.picks || wantStacks) && !noPicks;
-    const validBox = Number.isInteger(Number(box)) && Number(box) % 2 === 0 && Number(box) >= 32 && Number(box) <= 1024;
     const selection = useMemo(() => ({
         session_name: session,
         // CTF values and picks belong to the images, so they come along.
         ...parts, particles: wantStacks, ctf: needCtf, picks: needPicks, images: parts.images || needCtf || needPicks,
-        box_size: validBox ? Number(box) : 256,
+        box_size: Number(box) || 0,   // the backend checks it and says what's wrong
         invert,
         picking_run_name: needPicks ? run || null : null,
         particle_classes: classes,
         max_resolution: Number(resolution) > 0 ? Number(resolution) : null,
         magnification: Number(magnification) > 0 ? Math.round(Number(magnification)) : null,
-    }), [session, parts, needCtf, needPicks, box, validBox, invert, run, classes, resolution, magnification]);
+    }), [session, parts, needCtf, needPicks, box, invert, run, classes, resolution, magnification]);
     const nothing = !Object.values(parts).some(Boolean);
     // CTF values and picks belong to the images; stacks are cut from picks with CTF.
     const toggle = (key: Part, on: boolean) => {
@@ -418,9 +418,9 @@ export const SessionExportComponent = () => {
 
             {wantStacks && (
                 <Stack direction={{ xs: 'column', sm: 'row' }} spacing={2}>
-                    <TextField label="Box size (pixels)" type="number" size="small" value={box} error={!validBox}
+                    <TextField label="Box size (pixels)" type="number" size="small" value={box}
                         onChange={(e) => setBox(e.target.value)} sx={{ flex: 1 }}
-                        helperText={validBox ? 'In the motion-corrected image' : 'Even number, 32 to 1024'} />
+                        helperText="In the motion-corrected image: an even number, 32 to 1024" />
                     <FormControlLabel sx={{ flex: 1 }} label="Invert contrast (light particles)"
                         control={<Checkbox checked={invert} onChange={(e) => setInvert(e.target.checked)} />} />
                 </Stack>
@@ -447,8 +447,8 @@ export const SessionExportComponent = () => {
                             {parts.atlas && <>{selection.images && ' · '}<strong>{count(preview.overview)}</strong> atlas {preview.overview === 1 ? 'picture' : 'pictures'}</>}
                         </>
                     )}
-                    {wantStacks && validBox && preview.particles > 0 && (
-                        <Typography variant="body2">Particle stacks need up to <strong>{size(preview.particles * Number(box) ** 2 * 4)}</strong></Typography>
+                    {wantStacks && (preview.stack_bytes ?? 0) > 0 && (
+                        <Typography variant="body2">Particle stacks need up to <strong>{size(preview.stack_bytes ?? 0)}</strong></Typography>
                     )}
                     <LeftOut skipped={preview.skipped} />
                 </Alert>
@@ -458,7 +458,7 @@ export const SessionExportComponent = () => {
                 <TextField label="Export name" value={name} onChange={(e) => setName(e.target.value)} size="small" sx={{ flex: 1 }}
                     helperText="Letters, numbers, dots, dashes and underscores" />
                 <Button variant="contained" onClick={start} sx={{ height: 40 }}
-                    disabled={running || processing || starting || checking || !preview || empty || !name.trim() || badClasses || (needPicks && !run) || (wantStacks && (!validBox || !preview.particles))}>
+                    disabled={running || processing || starting || checking || !preview || empty || !name.trim() || badClasses || (needPicks && !run) || (wantStacks && !preview.particles)}>
                     Export
                 </Button>
             </Stack>

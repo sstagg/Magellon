@@ -108,6 +108,8 @@ export function useParticleOperations({
     // The image's real size, the screen picture's size (only a stand-in), and
     // whether these are old hand picks whose scale was never recorded.
     const [realShape, setRealShape] = useState<[number, number] | null>(null);
+    // Circle sizes for drawing picks, from the backend with the image size.
+    const [circleSizes, setCircleSizes] = useState<{ defaultRadius: number; maxRadius: number } | null>(null);
     const [realShapeFailed, setRealShapeFailed] = useState(false);
     const [naturalShape, setNaturalShape] = useState<[number, number] | null>(null);
     const [scaleUnknown, setScaleUnknown] = useState(false);
@@ -118,11 +120,16 @@ export function useParticleOperations({
         const oid = selectedImage?.oid;
         let current = true;
         setRealShape(null);
+        setCircleSizes(null);
         setRealShapeFailed(false);
         setNaturalShape(null);
         if (!oid) return;
         fetchImageShape(oid)
-            .then((shape) => { if (current) setRealShape(shape); })
+            .then((info) => {
+                if (!current) return;
+                setRealShape(info.image_shape);
+                setCircleSizes({ defaultRadius: info.default_radius, maxRadius: info.max_radius });
+            })
             .catch(() => { if (current) setRealShapeFailed(true); });
         return () => { current = false; };
     }, [selectedImage?.oid]);
@@ -725,6 +732,7 @@ export function useParticleOperations({
         isAutoPickingRunning,
         autoPickingProgress,
         imageShape,
+        circleSizes,
         setNaturalShape,
         scaleUnknown,
         setImageShape,
