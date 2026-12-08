@@ -44,6 +44,10 @@ export function usePickerPreview({
     const [retuning, setRetuning] = useState(false);
     const [training, setTraining] = useState(false);
     const retuneTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+    // Only the latest retune may update the picks: typing "16" retunes with 1
+    // then 16, and the slower radius-1 answer (tens of thousands of picks)
+    // used to arrive last and replace the right one.
+    const retuneAbort = useRef<AbortController | null>(null);
 
     // --- Preview ---
     const handlePreview = useCallback(async () => {
@@ -78,9 +82,8 @@ export function usePickerPreview({
             setPreviewCount(data.num_particles);
             setScoreMapPng(data.score_map_png_base64 || null);
 
-            const threshold = Number(pickerParams.threshold ?? (isTopazBackend ? -3.0 : 0.4));
             const pts: Point[] = (data.particles || []).map((p: BackendPick, i: number) =>
-                pointFromBackendPick(p, 'preview', i, threshold, isTopazBackend)
+                pointFromBackendPick(p, 'preview', i)
             );
             const shape = Array.isArray(data.image_shape) && data.image_shape.length === 2
                 ? [Number(data.image_shape[0]), Number(data.image_shape[1])] as [number, number] : undefined;
@@ -137,9 +140,8 @@ export function usePickerPreview({
             setPreviewId(data.preview_id || null);
             setPreviewCount(data.num_particles || 0);
             setScoreMapPng(null);
-            const threshold = data.engine_opts?.threshold ?? -3.0;
             const pts: Point[] = (data.particles || []).map((p: BackendPick, i: number) =>
-                pointFromBackendPick(p, 'trained', i, threshold, true)
+                pointFromBackendPick(p, 'trained', i)
             );
             onPreviewParticles(pts);
             setDrawerState('preview');
@@ -172,6 +174,9 @@ export function usePickerPreview({
 
         if (retuneTimer.current) clearTimeout(retuneTimer.current);
         retuneTimer.current = setTimeout(async () => {
+            retuneAbort.current?.abort();
+            const request = new AbortController();
+            retuneAbort.current = request;
             setRetuning(true);
             try {
                 const retuneToken = localStorage.getItem('access_token');
@@ -180,6 +185,7 @@ export function usePickerPreview({
                     + `?backend=${encodeURIComponent(selectedBackend)}`;
                 const res = await fetch(retuneUrl, {
                     method: 'POST', headers: { 'Content-Type': 'application/json', ...retuneAuthHeader },
+                    signal: request.signal,
                     body: JSON.stringify({
                         threshold: newParams.threshold ?? 0.4,
                         radius: newParams.radius ?? newParams.min_distance ?? null,
@@ -193,15 +199,15 @@ export function usePickerPreview({
                 });
                 if (res.ok) {
                     const data = await res.json();
+                    if (request.signal.aborted) return;   // a newer retune is on its way
                     setPreviewCount(data.num_particles);
-                    const threshold = Number(newParams.threshold ?? (isTopazBackend ? -3.0 : 0.4));
                     const pts: Point[] = (data.particles || []).map((p: BackendPick, i: number) =>
-                        pointFromBackendPick(p, 'retune', i, threshold, isTopazBackend)
+                        pointFromBackendPick(p, 'retune', i)
                     );
                     onPreviewParticles(pts);
                 }
-            } catch { /* ignore */ }
-            setRetuning(false);
+            } catch { /* aborted or failed: the newer retune or the old picks stand */ }
+            if (retuneAbort.current === request) setRetuning(false);
         }, 300);
     }, [previewId, selectedBackend, isTopazBackend, onPreviewParticles, onPickerParamsChange]);
 

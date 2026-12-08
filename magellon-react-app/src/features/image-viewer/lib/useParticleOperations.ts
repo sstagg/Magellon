@@ -1,3 +1,5 @@
+import { pointFromBackendPick } from '../model/particleSettingsCore.ts';
+import type { BackendPick } from '../model/particleSettingsTypes.ts';
 import { fetchImageShape } from '../../particle-picking/api/ParticlePickingRestService.ts';
 import type React from 'react';
 import { useState, useEffect, useCallback, useRef } from 'react';
@@ -50,18 +52,6 @@ export function clampConfidence(value: unknown, fallback = 1): number {
     const n = typeof value === 'number' ? value : Number(value);
     if (!Number.isFinite(n)) return fallback;
     return Math.max(0, Math.min(n, 1));
-}
-
-export function confidenceFromScore(score: unknown, isLogLikelihood = false): number {
-    const n = typeof score === 'number' ? score : Number(score);
-    if (!Number.isFinite(n)) return 0;
-    if (!isLogLikelihood) return clampConfidence(n, 0);
-    if (n >= 0) {
-        const z = Math.exp(-n);
-        return 1 / (1 + z);
-    }
-    const z = Math.exp(n);
-    return z / (1 + z);
 }
 
 export function pointRadius(point: Point, fallback: number): number {
@@ -512,22 +502,7 @@ export function useParticleOperations({
                 if (Array.isArray(result.image_shape) && result.image_shape.length === 2) {
                     setImageShape([result.image_shape[0], result.image_shape[1]]);
                 }
-                const threshold = Number(pickerParams.threshold ?? 0.4);
-                autoParticles = (result.particles || []).map((p: { x: number; y: number; score?: number; radius?: number }, idx: number) => {
-                    const score = Number(p.score ?? 0);
-                    const radius = Number(p.radius);
-                    return {
-                        x: p.x,
-                        y: p.y,
-                        id: `auto-${Date.now()}-${idx}`,
-                        type: 'auto' as const,
-                        confidence: confidenceFromScore(score),
-                        score,
-                        radius: Number.isFinite(radius) && radius > 0 ? radius : undefined,
-                        class: score >= threshold ? '1' : '4',
-                        timestamp: Date.now(),
-                    };
-                });
+                autoParticles = (result.particles || []).map((p: BackendPick, idx: number) => pointFromBackendPick(p, 'auto', idx));
 
                 const updatedParticles = [...particles, ...autoParticles];
                 setParticles(updatedParticles);

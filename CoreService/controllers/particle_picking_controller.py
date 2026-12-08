@@ -120,6 +120,20 @@ def _point_from_raw_pick(
     return point
 
 
+def _for_display(particles, threshold: float, is_topaz: bool):
+    """Add what the page shows for each pick: its confidence (0..1) and class
+    (Good at or above the threshold, else Uncertain). Computed here, as when
+    picks are saved, so the page only draws them. Topaz's radius is its pick
+    spacing, not the particle size, so it's left out."""
+    for p in particles:
+        score = float(p.get("score", 0.0))
+        p["confidence"] = _confidence_from_score(score, is_topaz)
+        p["class"] = "1" if score >= threshold else "4"
+        if is_topaz:
+            p.pop("radius", None)
+    return particles
+
+
 # ---------------------------------------------------------------------------
 # Wire shape — plugin owns TemplatePickerInput as its real input model
 # (PE2-UI, 2026-05-12). The facade now passes the validated body straight
@@ -313,6 +327,8 @@ async def template_pick_preview(req: PreviewRequest) -> PreviewResult:
         )
     except (BackendNotLive, CapabilityMissing, PluginCallFailed) as exc:
         raise _http_from_dispatch_error(exc)
+    threshold = float((req.model_extra or {}).get("threshold", -3.0 if is_topaz else 0.4))
+    _for_display(body.get("particles") or [], threshold, is_topaz)
     return PreviewResult.model_validate(body)
 
 
@@ -338,6 +354,7 @@ async def template_pick_retune(
         )
     except (BackendNotLive, CapabilityMissing, PluginCallFailed) as exc:
         raise _http_from_dispatch_error(exc)
+    _for_display(body.get("particles") or [], params.threshold, bool(backend and "topaz" in backend.lower()))
     return RetuneResult.model_validate(body)
 
 
@@ -952,10 +969,7 @@ async def train_topaz_session_model(
         except (BackendNotLive, CapabilityMissing, PluginCallFailed) as exc:
             raise _http_from_dispatch_error(exc)
 
-    radius_px = int(engine_opts["radius"]) * int(engine_opts["scale"])
-    for p in particles:
-        if not isinstance(p.get("radius"), (int, float)) or float(p.get("radius", 0)) <= 0:
-            p["radius"] = radius_px
+    _for_display(particles, float(engine_opts["threshold"]), True)
 
     model_id = f"topaz-session-{datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:8]}"
     model_dir = _topaz_session_model_dir(req.session_name)

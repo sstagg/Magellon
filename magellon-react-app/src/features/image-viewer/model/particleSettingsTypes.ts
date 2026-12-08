@@ -29,6 +29,9 @@ export interface BackendPick {
     y: number;
     score?: number;
     radius?: number;
+    /** 0..1 and Good ('1') / Uncertain ('4'), worked out by the backend. */
+    confidence?: number;
+    class?: string;
 }
 
 /** Session model returned by the train endpoint. */
