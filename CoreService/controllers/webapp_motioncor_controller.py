@@ -95,52 +95,20 @@ def get_directory_structure(root_path: str) -> List[DirectoryNode]:
 
 
 
-class ImageResponse(BaseModel):
-    images: List[List[List[float]]]
-    total_images: int
-    height: int
-    width: int
-
 class MetadataResponse(BaseModel):
     metadata: Dict[str, List[int]]
 
 
-
-def read_images_from_mrc(file_path: str, start_idx: int, count: int) -> ImageResponse:
-    """Read a subset of images from an MRC file."""
-    try:
-        with mrcfile.mmap(file_path, mode='r', permissive=True) as mrc:
-            data = mrc.data
-            total_images = data.shape[0]
-
-            # Validate indices
-            if start_idx >= total_images:
-                raise HTTPException(status_code=400, message="Start index out of range")
-
-            end_idx = min(start_idx + count, total_images)
-            subset = data[start_idx:end_idx]
-
-            # Normalize the data
-            data_min = subset.min()
-            data_max = subset.max()
-            normalized_data = ((subset - data_min) / (data_max - data_min) * 255).tolist()
-
-            return ImageResponse(
-                images=normalized_data,
-                total_images=total_images,
-                height=data.shape[1],
-                width=data.shape[2]
-            )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
 
 def _readable_mrc(file_path: str) -> str:
     """An MRC file under GPFS, Magellon's home or the jobs folder; anything
     else is refused."""
     from config import MAGELLON_GPFS_DIR, MAGELLON_HOME_DIR
     from core.paths import from_canonical_gpfs_path
-    path = os.path.realpath(from_canonical_gpfs_path(file_path))
-    roots = [os.path.realpath(r) for r in (MAGELLON_GPFS_DIR, MAGELLON_HOME_DIR, MAGELLON_JOBS_DIR) if r]
+    # normpath removes ".." (so a path can't climb out); links that admins put
+    # inside the data folders (the test copy links live sessions) are allowed.
+    path = os.path.normpath(from_canonical_gpfs_path(file_path))
+    roots = [os.path.normpath(r) for r in (MAGELLON_GPFS_DIR, MAGELLON_HOME_DIR, MAGELLON_JOBS_DIR) if r]
     if not path.lower().endswith((".mrc", ".mrcs")) or not any(path == r or path.startswith(r + os.sep) for r in roots):
         raise HTTPException(status_code=403, detail="Only MRC files in the data folders can be shown")
     if not os.path.isfile(path):
@@ -166,25 +134,6 @@ async def mrc_slice_picture(file_path: str, index: int = 0, brightness: float = 
     except IndexError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     return StreamingResponse(io.BytesIO(png), media_type="image/png")
-
-
-@motioncor_router.get("/mrc/")
-async def get_images(
-    file_path: str,
-    start_idx: int = 0,
-    count: int = 10,
-    user_id: UUID = Depends(get_current_user_id)  # ✅ Authentication required
-) -> ImageResponse:
-    """
-    Get a subset of images from an MRC file.
-
-    **Requires:** Authentication
-    **Security:** Authenticated users can read MRC files
-    **Note:** This allows direct file system access
-    """
-    logger.debug(f"User {user_id} reading MRC file: {file_path} (start: {start_idx}, count: {count})")
-    return read_images_from_mrc(file_path, start_idx, count)
-
 
 
 class FileItem(BaseModel):

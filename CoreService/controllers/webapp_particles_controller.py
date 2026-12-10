@@ -49,7 +49,7 @@ async def create_particle_picking(
             image = db.query(Image).filter_by(name=image_name_or_oid).first()
 
         if not image:
-            return HTTPException(status_code=404, detail="Image not found")
+            raise HTTPException(status_code=404, detail="Image not found")
 
         # ✅ Check session access
         if image.session_id:
@@ -58,35 +58,34 @@ async def create_particle_picking(
                 raise HTTPException(status_code=403, detail="Access denied to this image")
 
     except NoResultFound:
-        # db.close()
-        return HTTPException(status_code=404, detail="Image not found")
+        raise HTTPException(status_code=404, detail="Image not found")
 
     try:
-        # Check if a "manual" Particlepickingjob already exists
-        image_meta_data = db.query(ImageMetaData).filter_by(name=meta_name).one()
-    except NoResultFound:
-        # If it doesn't exist, create a new one
-        image_meta_data = ImageMetaData(
-
-            oid=uuid.uuid4(),
-            name=meta_name,
-            # description="manual job for particle picking",
-            created_date=datetime.now(),
-            image_id=image.oid,
-            type=5
-            # msession=image.msession if image.msession is not None else None,
-            # Add other necessary fields here
-        )
-        # if image.msession is not None:
-        #     # Include the image's session in the job and item
-        #     manual_job.msession = image.msession
-        db.add(image_meta_data)
-        db.commit()
-        db.refresh(image_meta_data)
-
+        # A set with this name on this image already: return it. (The name is
+        # unique per image, not across the database.)
+        image_meta_data = (db.query(ImageMetaData)
+                           .filter(ImageMetaData.image_id == image.oid, ImageMetaData.type == 5,
+                                   ImageMetaData.name == meta_name, ImageMetaData.GCRecord.is_(None))
+                           .first())
+        if image_meta_data is None:
+            image_meta_data = ImageMetaData(
+                oid=uuid.uuid4(),
+                name=meta_name,
+                created_date=datetime.now(),
+                image_id=image.oid,
+                type=5,
+            )
+            db.add(image_meta_data)
+            db.commit()
+            db.refresh(image_meta_data)
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail=str(e))
+    return ParticlePickingDto(
+        oid=image_meta_data.oid, name=image_meta_data.name, image_id=image_meta_data.image_id,
+        data=image_meta_data.data, data_json=json.dumps(image_meta_data.data_json),
+        **picks_summary(image_meta_data.name, image_meta_data.data_json),
+    )
 
 
 @particles_router.get('/particle-pickings')

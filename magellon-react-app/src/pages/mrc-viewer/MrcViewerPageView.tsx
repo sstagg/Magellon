@@ -1,7 +1,9 @@
 import React, {useEffect, useState} from 'react';
 import {
     Box,
+    Button,
     MenuItem,
+    TextField,
     Pagination,
     Select,
     Slider,
@@ -22,6 +24,7 @@ import { Panel, Group, Separator } from 'react-resizable-panels';
 import { Maximize2, Minimize2 } from 'lucide-react';
 import {settings} from "../../shared/config/settings.ts";
 import DirectoryTreeView from "../../shared/ui/DirectoryTreeView.tsx";
+import { PathBrowseDialog } from "../../features/data-import/ui/PathBrowseDialog.tsx";
 import getAxiosClient from '../../shared/api/AxiosClient.ts';
 import { apiErrorMessage } from '../../shared/api/apiError.ts';
 import { useDrawerOpen } from '../../shared/lib/useDrawerOpen.ts';
@@ -109,7 +112,11 @@ const ResizeHandle = ({ direction }: { direction: 'horizontal' | 'vertical' }) =
     </Separator>
 );
 
-const MrcViewerPageView: React.FC<MRCViewerProps> = ({mrcFilePath = "C:\\Users\\18505\\Downloads\\templates_selected.mrc", metadataFiles: _metadataFiles = []}) => {
+const MrcViewerPageView: React.FC<MRCViewerProps> = ({mrcFilePath = "", metadataFiles: _metadataFiles = []}) => {
+    // The file to show: typed or chosen with Browse (starts from the prop).
+    const [filePath, setFilePath] = useState(mrcFilePath);
+    const [typedPath, setTypedPath] = useState(mrcFilePath);
+    const [browsing, setBrowsing] = useState(false);
     const theme = useTheme();
     const [_selectedDirectory, _setSelectedDirectory] = useState('');
     const [selectedImage, setSelectedImage] = useState<number | null>(null);
@@ -128,7 +135,8 @@ const MrcViewerPageView: React.FC<MRCViewerProps> = ({mrcFilePath = "C:\\Users\\
     useEffect(() => {
         const fetchImages = async () => {
             try {
-                const response = await apiClient.get('/web/mrc/info', { params: { file_path: mrcFilePath } });
+                if (!filePath) { setImageData(null); return; }
+                const response = await apiClient.get('/web/mrc/info', { params: { file_path: filePath } });
                 setImageData(response.data);
             } catch (error) {
                 console.error('Error fetching images:', apiErrorMessage(error, 'unknown error'));
@@ -137,7 +145,7 @@ const MrcViewerPageView: React.FC<MRCViewerProps> = ({mrcFilePath = "C:\\Users\\
         };
 
         fetchImages();
-    }, [mrcFilePath, page, itemsPerPage]);
+    }, [filePath, page, itemsPerPage]);
 
     // The slices on this page of the grid.
     const firstSlice = (page - 1) * itemsPerPage;
@@ -165,7 +173,7 @@ const MrcViewerPageView: React.FC<MRCViewerProps> = ({mrcFilePath = "C:\\Users\\
                 onClick={() => setSelectedImage(index)}
             >
                 <Box sx={{ position: 'relative', p: 0.25 }}>
-                    <MrcSlice path={mrcFilePath} index={index} brightness={brightness} contrast={contrast}
+                    <MrcSlice path={filePath} index={index} brightness={brightness} contrast={contrast}
                         size={Math.round(256 * scale)} />
                     <Chip
                         label={index + 1}
@@ -252,17 +260,15 @@ const MrcViewerPageView: React.FC<MRCViewerProps> = ({mrcFilePath = "C:\\Users\\
                         <Typography variant="h6" component="h1" sx={{ fontWeight: 600 }}>
                             MRC Viewer
                         </Typography>
-                        <Typography
-                            variant="body2"
-                            sx={{
-                                color: "text.secondary",
-                                maxWidth: 300,
-                                overflow: 'hidden',
-                                textOverflow: 'ellipsis',
-                                whiteSpace: 'nowrap'
-                            }}>
-                            {mrcFilePath}
-                        </Typography>
+                        <TextField size="small" placeholder="/gpfs/... .mrc or .mrcs file" value={typedPath} sx={{ minWidth: 380 }}
+                            onChange={(e) => setTypedPath(e.target.value)}
+                            onKeyDown={(e) => { if (e.key === 'Enter') { setPage(1); setFilePath(typedPath.trim()); } }} />
+                        <Button size="small" variant="outlined" onClick={() => { setPage(1); setFilePath(typedPath.trim()); }}>Open</Button>
+                        <Button size="small" onClick={() => setBrowsing(true)}>Browse</Button>
+                        <PathBrowseDialog open={browsing} mode="file" title="Choose an MRC file"
+                            startPath={filePath ? filePath.split('/').slice(0, -1).join('/') || '/gpfs' : '/gpfs'}
+                            onClose={() => setBrowsing(false)}
+                            onChoose={(path) => { setBrowsing(false); setTypedPath(path); setPage(1); setFilePath(path); }} />
                     </Stack>
 
                     <Stack direction="row" spacing={1} sx={{
@@ -401,8 +407,8 @@ const MrcViewerPageView: React.FC<MRCViewerProps> = ({mrcFilePath = "C:\\Users\\
                                                     alignItems: "center",
                                                     height: "100%"
                                                 }}>
-                                                <Typography variant="h6" color="error">
-                                                    Failed to load images
+                                                <Typography variant="h6" color={filePath ? "error" : "text.secondary"}>
+                                                    {filePath ? "Failed to load images" : "Choose an MRC file above"}
                                                 </Typography>
                                             </Box>
                                         )}
@@ -652,8 +658,8 @@ const MrcViewerPageView: React.FC<MRCViewerProps> = ({mrcFilePath = "C:\\Users\\
                                         alignItems: "center",
                                         height: "100%"
                                     }}>
-                                    <Typography variant="h6" color="error">
-                                        Failed to load images
+                                    <Typography variant="h6" color={filePath ? "error" : "text.secondary"}>
+                                        {filePath ? "Failed to load images" : "Choose an MRC file above"}
                                     </Typography>
                                 </Box>
                             )}

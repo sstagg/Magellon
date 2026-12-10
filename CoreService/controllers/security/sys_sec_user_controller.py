@@ -3,7 +3,8 @@ from datetime import datetime, timedelta
 from uuid import UUID
 import bcrypt
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from starlette import status
 
@@ -354,11 +355,31 @@ async def unlock_user(
     return {"message": "User unlocked successfully"}
 
 
+class ChangePasswordBody(BaseModel):
+    current_password: str
+    new_password: str
+
+
+class AdminResetPasswordBody(BaseModel):
+    new_password: str
+    require_change_on_login: bool = True
+
+
+def _from_body_or_query(body, name: str, query_value):
+    """Passwords belong in the request body, not the web address (which ends
+    up in logs). The address form still works for older callers."""
+    value = getattr(body, name) if body is not None else query_value
+    if value is None:
+        raise HTTPException(status_code=422, detail=f"{name} is required")
+    return value
+
+
 @sys_sec_user_router.post('/{user_id}/change-password')
 async def change_password(
         user_id: UUID,
-        current_password: str,
-        new_password: str,
+        body: Optional[ChangePasswordBody] = Body(None),
+        current_password: Optional[str] = Query(None, include_in_schema=False),
+        new_password: Optional[str] = Query(None, include_in_schema=False),
         current_user_id: UUID = Depends(get_current_user_id),
         db: Session = Depends(get_db)
 ):
@@ -376,6 +397,8 @@ async def change_password(
             detail="You can only change your own password"
         )
 
+    current_password = _from_body_or_query(body, "current_password", current_password)
+    new_password = _from_body_or_query(body, "new_password", new_password)
     check_password(new_password)
 
     user = get_user_or_404(db, user_id)
@@ -403,8 +426,9 @@ async def change_password(
 @sys_sec_user_router.post('/{user_id}/admin-reset-password')
 async def admin_reset_password(
         user_id: UUID,
-        new_password: str,
-        require_change_on_login: bool = True,
+        body: Optional[AdminResetPasswordBody] = Body(None),
+        new_password: Optional[str] = Query(None, include_in_schema=False),
+        require_change_on_login: bool = Query(True, include_in_schema=False),
         current_user_id: UUID = Depends(get_current_user_id),
         _: None = Depends(require_role('Administrator')),
         db: Session = Depends(get_db)
@@ -423,6 +447,9 @@ async def admin_reset_password(
         require_change_on_login: Whether user must change password on next login (default: True)
         current_user_id: ID of the admin performing the reset (from JWT/session)
     """
+    new_password = _from_body_or_query(body, "new_password", new_password)
+    if body is not None:
+        require_change_on_login = body.require_change_on_login
     check_password(new_password)
 
     # Validate target user exists

@@ -295,12 +295,10 @@ class UserApiService {
 
     // Change password (user changing their own password - requires current password)
     async changePassword(userId: string, currentPassword: string, newPassword: string): Promise<{ message: string }> {
-        const searchParams = new URLSearchParams();
-        searchParams.set('current_password', currentPassword);
-        searchParams.set('new_password', newPassword);
-
-        return this.request<{ message: string }>(`/${userId}/change-password?${searchParams.toString()}`, {
+        // In the body: a web address ends up in server and proxy logs.
+        return this.request<{ message: string }>(`/${userId}/change-password`, {
             method: 'POST',
+            body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
         });
     }
 
