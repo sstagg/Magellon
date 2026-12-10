@@ -385,6 +385,9 @@ class MagellonImporter(BaseImporter):
             if not defects_path:
                 defects_path = self._find_defects_reference()
 
+            if getattr(self, "db_msession", None) is not None:
+                from services.gain_reference import gain_as_mrc
+                source_gains_file = gain_as_mrc(source_gains_file, self.db_msession.name)
             sent = bool(dispatch_motioncor_task(
                 task_id=task_dto.task_id,
                 gain_path=source_gains_file,

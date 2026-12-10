@@ -711,13 +711,15 @@ def convertToMRC(file, directorypath):
     return output_file
 
 def is_mrc_file(filepath):
-    if not filepath.lower().endswith('.mrc'):
-        return False  # Quick rejection based on file extension
-    
+    """A real MRC file: .mrc with the format's "MAP " marker at byte 208.
+    (mrcfile's permissive mode also opens TIFFs, so it can't tell them apart.)"""
+    if not filepath or not filepath.lower().endswith('.mrc'):
+        return False
     try:
-        with mrcfile.open(filepath, permissive=True) as mrc:
-            return mrc.header is not None  # Valid MRC files should have a header
-    except Exception:
+        with open(filepath, 'rb') as f:
+            f.seek(208)
+            return f.read(4) == b'MAP '
+    except OSError:
         return False
 def is_mrc(file_path):
     """Check if a file is in MRC format."""

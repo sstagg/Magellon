@@ -5,7 +5,7 @@ import subprocess
 import json
 import concurrent.futures
 from core.helper import push_info_to_debug_queue
-from utils import get_dw_file, get_dw_files, save_gain_file,convertToMRC,is_mrc_file,getImageSize,validateInput,build_motioncor3_command,getFrameAlignment,getPatchFrameAlignment,createframealignImage,isFilePresent,createframealignCenterImage,getFilecontentsfromThread
+from utils import get_dw_file, get_dw_files, convertToMRC,is_mrc_file,getImageSize,validateInput,build_motioncor3_command,getFrameAlignment,getPatchFrameAlignment,createframealignImage,isFilePresent,createframealignCenterImage,getFilecontentsfromThread
 from datetime import datetime
 from core.settings import AppSettingsSingleton
 from magellon_sdk.models import MotionCorInput, OutputFile, TaskMessage, TaskResultMessage, DebugInfo, ImageMetaData
@@ -81,6 +81,27 @@ def _container_path(path: str | None) -> str | None:
     return os.path.normpath(normalized).replace("\\", "/")
 
 
+def _cached_mrc_gain(gain_path: str) -> str:
+    """One MRC copy per gain file (named from its path, size and date) in
+    <jobs>/gain_cache, made once and shared by every movie."""
+    import hashlib
+    import uuid
+    stat = os.stat(gain_path)
+    key = hashlib.sha1(f"{os.path.realpath(gain_path)}|{stat.st_size}|{stat.st_mtime_ns}".encode()).hexdigest()[:16]
+    cache = os.path.join(AppSettingsSingleton.get_instance().JOBS_DIR, "gain_cache")
+    target = os.path.join(cache, f"{os.path.splitext(os.path.basename(gain_path))[0]}_{key}.mrc")
+    if is_mrc_file(target):
+        return target
+    work = os.path.join(cache, f".{uuid.uuid4().hex}")   # converted here, then moved in whole
+    os.makedirs(work, exist_ok=True)
+    try:
+        os.replace(convertToMRC(gain_path, work), target)
+    finally:
+        import shutil
+        shutil.rmtree(work, ignore_errors=True)
+    return target
+
+
 async def do_motioncor(params: TaskMessage)->TaskResultMessage:
 
     log_path = None
@@ -145,8 +166,9 @@ async def do_motioncor(params: TaskMessage)->TaskResultMessage:
         params.data["OutMrc"] = the_task_data.OutMrc
         the_task_data.LogDir = directory_path
         if not is_mrc_file(the_task_data.Gain):
-            the_task_data.Gain=convertToMRC(the_task_data.Gain,directory_path)
-            save_gain_file(the_task_data.Gain,directory_path)
+            # Imports send an MRC gain already; anything else is converted once
+            # per gain file and reused, not again for every movie.
+            the_task_data.Gain = _cached_mrc_gain(the_task_data.Gain)
         command = build_motioncor3_command(the_task_data)
         logger.info("Command: %s", command)
         return_code, output = run_and_log(os.path.join(os.getcwd(),command), log_path)

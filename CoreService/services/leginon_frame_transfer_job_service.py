@@ -384,6 +384,11 @@ class LeginonFrameTransferJobService:
                 frames_dir, defects_dir_names, ('defect',)
             )
 
+        # MotionCor reads MRC gains: convert once into the session's gains
+        # folder, instead of every movie's task converting it again.
+        from services.gain_reference import gain_as_mrc
+        self.gains_path = gain_as_mrc(self.gains_path, session_name)
+
     def _fetch_leginon_session_data(self):
         session_name = self.params.session_name
         self.leginon_cursor.execute("SELECT * FROM SessionData WHERE name = %s", (session_name,))

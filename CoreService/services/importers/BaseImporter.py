@@ -784,6 +784,10 @@ class BaseImporter(ABC):
             # Find gain reference if not provided
             if not gain_path:
                 gain_path = self._find_gain_reference()
+            # MRC once per session, not converted again by every movie's task.
+            if gain_path and getattr(self, "db_msession", None) is not None:
+                from services.gain_reference import gain_as_mrc
+                gain_path = gain_as_mrc(gain_path, self.db_msession.name)
             defects_path = None
             if not defects_path:
                 defects_path = self._find_defects_reference()
