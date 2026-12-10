@@ -43,10 +43,10 @@ type ExportResult = {
 type Job = { job_id: string; status: string; progress: number; error?: string | null; result?: ExportResult | null };
 
 const PARTS: { key: Part; label: string; help: string }[] = [
-    { key: 'images', label: 'Motion-corrected images', help: 'Dose-weighted' },
-    { key: 'ctf', label: 'CTF', help: 'Values, images and plots' },
-    { key: 'picks', label: 'Particle picks', help: 'Positions, one file per image' },
-    { key: 'particles', label: 'Particle stacks', help: 'One per image' },
+    { key: 'images', label: 'Motion-corrected images', help: "Dose-weighted (_DW.mrc), with MotionCor's shifts per frame" },
+    { key: 'ctf', label: 'CTF', help: 'Defocus, astigmatism and resolution, in the star files' },
+    { key: 'picks', label: 'Particle picks', help: 'Positions, one star file per image' },
+    { key: 'particles', label: 'Particle stacks', help: 'A stack and its star file per image, and particles.star with all of them and their CTF' },
     { key: 'atlas', label: 'Atlas', help: 'Atlas pictures of the grid' },
 ];
 // The step that makes each exported part, and its button.

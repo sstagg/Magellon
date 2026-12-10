@@ -3,14 +3,16 @@
 Layout (only the parts the user ticked are made):
 
     <home>/exports/<session>/<name>/
-        Images/      motion-corrected, dose-weighted images (links)
-        CTF/         CTF images, plots and logs (links)
-        Picks/       one .star per image
-        Particles/   one .mrcs stack of cut-out particles per image
-        MotionCorr/  motion correction logs and shifts (links), with Images/
+        Images/      motion-corrected, dose-weighted images, <image>_DW.mrc (links)
+        Picks/       one .star of positions per image
+        Particles/   per image: a .mrcs stack of cut-out particles and its .star
+        MotionCorr/  each image's whole-frame shifts, MotionCor's -patch-Full.log (links)
         Atlas/       the session's atlas pictures (links)
         micrographs_ctf.star (or micrographs.star without CTF), picks.star,
         particles.star, README.txt
+
+CTF values go in the star files only: outside Magellon nobody needs the
+CTF fit images, plots and logs.
 
 Links hold the server's real paths (Docker's /magellon and /gpfs mean nothing
 outside the containers). Work happens in "<name>.part" and is renamed when done.
@@ -299,9 +301,12 @@ def _write(path: str, text: str) -> None:
         handle.write(text)
 
 
-_CTF_FILES = (("_ctf_output.mrc", ".ctf"), ("_ctf_output.mrc-plots.png", "_plots.png"),
-              ("_ctf_output.mrc-powerspec.jpg", "_powerspec.jpg"), ("_ctf_output.txt", ".txt"),
-              ("_ctf_output_avrot.txt", "_avrot.txt"), ("_ctffind.log", "_ctffind.log"))
+SHIFTS_LOG = "-patch-full.log"      # MotionCor's whole-frame shifts per frame (MotionCor2: -patch-, 3: -Patch-)
+
+
+def image_file(name: str) -> str:
+    """Where an image's dose-weighted sum is in the export (star files use this path)."""
+    return f"Images/{name}_DW.mrc"
 
 
 def run_export(plan: ExportPlan, session_name: str, sel: ExportSelection, target: str,
@@ -325,7 +330,6 @@ def run_export(plan: ExportPlan, session_name: str, sel: ExportSelection, target
 
 def _fill(plan: ExportPlan, session_name: str, sel: ExportSelection, root: str,
           progress: Callable[[int, int], None], cancelled: Callable[[], bool]) -> Dict[str, Any]:
-    home = os.path.join(MAGELLON_HOME_DIR, session_name)
     need_images = sel.images or sel.wants_ctf or sel.wants_picks
 
     def folder(name: str) -> str:
@@ -358,27 +362,23 @@ def _fill(plan: ExportPlan, session_name: str, sel: ExportSelection, root: str,
             continue
 
         if need_images:
-            _link(im.mrc, os.path.join(folder("Images"), f"{im.name}.mrc"))
+            folder("Images")
+            _link(im.mrc, os.path.join(root, image_file(im.name)))
             linked += 1
-        if sel.wants_ctf:
-            src = os.path.join(home, "ctf", im.name, im.name)
-            for end, new in _CTF_FILES:
-                if im.ctf and os.path.exists(src + end):
-                    _link(src + end, os.path.join(folder("CTF"), im.name + new))
-        if need_images:   # logs and shifts belong to the image
+            # The shifts belong to the image; MotionCor's other logs mean little outside Magellon.
             directory = os.path.dirname(im.mrc)
             for f in sorted(os.listdir(directory)):
-                if not f.endswith(".mrc"):
-                    _link(os.path.join(directory, f), os.path.join(folder("MotionCorr"), f))
+                if f.lower().endswith(SHIFTS_LOG):
+                    _link(os.path.join(directory, f), os.path.join(folder("MotionCorr"), f"{im.name}-patch-Full.log"))
 
         if need_images and (im.ctf or not sel.wants_ctf):
             contrast = float((im.ctf or {}).get("amplitude_contrast", 0.1))
             group = optics.setdefault((round(pixel, 4), im.voltage, im.cs, contrast), len(optics) + 1)
-            row: List[Any] = [f"Images/{im.name}.mrc", group]
+            row: List[Any] = [image_file(im.name), group]
             if im.ctf:
                 c = im.ctf                      # metres and radians -> Å and degrees
                 u, v = float(c["defocus1"]) * 1e10, float(c["defocus2"]) * 1e10
-                row += [f"CTF/{im.name}.ctf:mrc", u, v, abs(u - v),
+                row += [u, v, abs(u - v),
                         float(c.get("angle_astigmatism") or 0) * 57.29577951,
                         float(c.get("extra_phase_shift") or 0) * 57.29577951,
                         float(c.get("confidence") or 0), float(c.get("resolution_50_percent") or 0)]
@@ -401,7 +401,7 @@ def _fill(plan: ExportPlan, session_name: str, sel: ExportSelection, root: str,
             if inside:
                 _write(os.path.join(folder("Picks"), f"{im.name}.star"),
                        _loop("", ["rlnCoordinateX", "rlnCoordinateY", "rlnAutopickFigureOfMerit"], inside))
-                pick_list.append([f"Images/{im.name}.mrc", f"Picks/{im.name}.star"])
+                pick_list.append([image_file(im.name), f"Picks/{im.name}.star"])
                 particles += len(inside)
                 if sel.particles:
                     jobs.append((im, inside, group, pixel))
@@ -416,7 +416,7 @@ def _fill(plan: ExportPlan, session_name: str, sel: ExportSelection, root: str,
         star = "micrographs_ctf.star" if sel.wants_ctf else "micrographs.star"
         labels = ["rlnMicrographName", "rlnOpticsGroup"]
         if sel.wants_ctf:
-            labels += ["rlnCtfImage", "rlnDefocusU", "rlnDefocusV", "rlnCtfAstigmatism", "rlnDefocusAngle",
+            labels += ["rlnDefocusU", "rlnDefocusV", "rlnCtfAstigmatism", "rlnDefocusAngle",
                        "rlnPhaseShift", "rlnCtfFigureOfMerit", "rlnCtfMaxResolution"]
         groups = [[f"opticsGroup{g}", g, k[0], k[0], k[1], k[2], k[3]] for k, g in optics.items()]
         _write(os.path.join(root, star),
@@ -484,6 +484,19 @@ def _stacks(jobs, optics: Dict[Tuple, int], sel: ExportSelection, root: str, ski
         return cut_particles(im.mrc, positions, sel.box_size, sel.invert,
                              os.path.join(folder, f"{im.name}.mrcs"), pixel)
 
+    def optics_block(groups_used) -> str:
+        groups = [[f"opticsGroup{g}", g, k[0], k[0], sel.box_size, 2, 0, k[1], k[2], k[3]]
+                  for k, g in optics.items() if g in groups_used]
+        return _loop("optics", ["rlnOpticsGroupName", "rlnOpticsGroup", "rlnMicrographOriginalPixelSize",
+                                "rlnImagePixelSize", "rlnImageSize", "rlnImageDimensionality",
+                                "rlnCtfDataAreCtfPremultiplied", "rlnVoltage", "rlnSphericalAberration",
+                                "rlnAmplitudeContrast"], groups)
+
+    def particles_block(rows_) -> str:
+        return _loop("particles", ["rlnImageName", "rlnMicrographName", "rlnOpticsGroup", "rlnCoordinateX",
+                                   "rlnCoordinateY", "rlnAutopickFigureOfMerit", "rlnDefocusU", "rlnDefocusV",
+                                   "rlnDefocusAngle", "rlnPhaseShift"], rows_)
+
     rows: List[List[Any]] = []
     with ThreadPoolExecutor(max_workers=3) as pool:     # the web server shares these CPUs
         for n, (job, kept) in enumerate(zip(jobs, pool.map(cut, jobs))):
@@ -501,29 +514,22 @@ def _stacks(jobs, optics: Dict[Tuple, int], sel: ExportSelection, root: str, ski
             u, v = float(c["defocus1"]) * 1e10, float(c["defocus2"]) * 1e10
             angle = float(c.get("angle_astigmatism") or 0) * 57.29577951
             phase = float(c.get("extra_phase_shift") or 0) * 57.29577951
-            for i, (x, y, score) in enumerate(kept, 1):
-                rows.append([f"{i:06d}@Particles/{im.name}.mrcs", f"Images/{im.name}.mrc", group,
-                             x, y, score, u, v, angle, phase])
-    if rows:
-        groups = [[f"opticsGroup{g}", g, k[0], k[0], sel.box_size, 2, 0, k[1], k[2], k[3]]
-                  for k, g in optics.items()]
+            mine = [[f"{i:06d}@Particles/{im.name}.mrcs", image_file(im.name), group,
+                     x, y, score, u, v, angle, phase] for i, (x, y, score) in enumerate(kept, 1)]
+            if mine:     # each stack has its own star file, next to it
+                _write(os.path.join(folder, f"{im.name}.star"), optics_block({group}) + particles_block(mine))
+            rows += mine
+    if rows:             # and one star file with every particle
         _write(os.path.join(root, "particles.star"),
-               _loop("optics", ["rlnOpticsGroupName", "rlnOpticsGroup", "rlnMicrographOriginalPixelSize",
-                                "rlnImagePixelSize", "rlnImageSize", "rlnImageDimensionality",
-                                "rlnCtfDataAreCtfPremultiplied", "rlnVoltage", "rlnSphericalAberration",
-                                "rlnAmplitudeContrast"], groups)
-               + _loop("particles", ["rlnImageName", "rlnMicrographName", "rlnOpticsGroup", "rlnCoordinateX",
-                                     "rlnCoordinateY", "rlnAutopickFigureOfMerit", "rlnDefocusU", "rlnDefocusV",
-                                     "rlnDefocusAngle", "rlnPhaseShift"], rows))
+               optics_block({r[2] for r in rows}) + particles_block(rows))
     return len(rows)
 
 
 def _readme(session_name: str, sel: ExportSelection, r: Dict[str, Any], root: str) -> str:
-    about = {"Images": "motion-corrected, dose-weighted images (links)",
-             "CTF": "CTF images, plots and logs (links)",
+    about = {"Images": "motion-corrected, dose-weighted images, <image>_DW.mrc (links)",
              "Picks": "particle positions, in pixels of the images in Images/",
-             "Particles": "one stack per image, same name as the image",
-             "MotionCorr": "motion correction logs and shifts (links)",
+             "Particles": "per image: a stack (.mrcs) and its star file (.star), with CTF values",
+             "MotionCorr": "whole-frame shifts of each image, MotionCor's -patch-Full.log (links)",
              "Atlas": "atlas pictures of the grid (links)"}
     lines = [f"Magellon export of session {session_name}",
              f"Made {datetime.utcnow():%Y-%m-%d %H:%M} UTC", "", "Folders"]
