@@ -37,7 +37,7 @@ const runOutcome = (name: string, job: RunJob) => {
     return `${name} finished: ${count(failed)} of ${count(total)} images failed.${why}`;
 };
 type ExportResult = {
-    folder: string; images: number; in_star: number; picked_images: number; particles: number;
+    folder: string; keep_days?: number; images: number; in_star: number; picked_images: number; particles: number;
     skipped: Record<string, number>; stacked: number; overview: number;
 };
 type Job = { job_id: string; status: string; progress: number; error?: string | null; result?: ExportResult | null };
@@ -484,6 +484,11 @@ export const SessionExportComponent = () => {
                         job.result.overview > 0 && `${count(job.result.overview)} atlas ${job.result.overview === 1 ? 'picture' : 'pictures'}`,
                     ].filter(Boolean).join(', ') || 'nothing'} to:
                     <Box component="code" sx={{ display: 'block', mt: 0.5, wordBreak: 'break-all' }}>{job.result.folder}</Box>
+                    {(job.result.keep_days ?? 0) > 0 && (
+                        <Typography variant="body2" sx={{ mt: 0.5 }} data-testid="export-keep-days">
+                            Copy it somewhere else: exports are removed {job.result.keep_days} days after they're made. You can export again any time.
+                        </Typography>
+                    )}
                     <LeftOut skipped={job.result.skipped} />
                 </Alert>
             )}

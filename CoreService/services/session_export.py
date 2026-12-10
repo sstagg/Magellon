@@ -318,6 +318,8 @@ def run_export(plan: ExportPlan, session_name: str, sel: ExportSelection, target
         shutil.rmtree(part, ignore_errors=True)  # removes links, never what they point to
         raise
     result["folder"] = host_path(target)
+    from services.jobs_cleanup import EXPORT_KEEP_DAYS
+    result["keep_days"] = EXPORT_KEEP_DAYS      # removed after this many days unchanged
     return result
 
 

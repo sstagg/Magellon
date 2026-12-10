@@ -18,7 +18,9 @@ If the database can't be read, that night's clean-up is skipped: without
 knowing what is active nothing is deleted.
 
 The same run removes the logs of Jobs tab tests from <home>/testing, which
-aren't kept: see clean_test_logs.
+aren't kept: see clean_test_logs. It also removes session exports
+(<home>/exports/<session>/<name>) unchanged for ``EXPORT_KEEP_DAYS``: they
+can be made again from the Export page. See clean_exports.
 """
 import logging
 import os
@@ -34,6 +36,9 @@ QUIET_HOURS = 2
 # Where Jobs tab tests keep their run logs (core/motioncor_test_result_processor.py).
 TEST_LOGS_DIR = "testing"
 TEST_LOGS = (("fao", "_motioncor.log"), ("ctf", "_ctffind.log"))
+# Session exports (services/session_export.py) are kept this many days after their last change.
+EXPORTS_DIR = "exports"
+EXPORT_KEEP_DAYS = float(os.environ.get("MAGELLON_EXPORT_KEEP_DAYS", "7"))
 
 _last_run_date: Optional[str] = None
 
@@ -161,6 +166,42 @@ def clean_test_logs(now: Optional[float] = None) -> dict:
     return {"removed": removed, "kept_recent": kept_recent}
 
 
+def clean_exports(now: Optional[float] = None) -> dict:
+    """Remove exports in <home>/exports/<session>/ unchanged for EXPORT_KEEP_DAYS.
+
+    An export being written changes all the time, so it is never old enough.
+    Exports are mostly links: they are removed, never what they point to.
+    Empty session folders stay: an export starting now may be about to use one."""
+    from config import MAGELLON_HOME_DIR
+
+    root = os.path.join(MAGELLON_HOME_DIR, EXPORTS_DIR)
+    if EXPORT_KEEP_DAYS <= 0 or not os.path.isdir(root):
+        return {"removed": 0, "freed_gb": 0.0, "kept": 0}
+    cutoff = (now or time.time()) - EXPORT_KEEP_DAYS * 86400
+    removed = kept = freed = 0
+    for session in os.scandir(root):
+        if not session.is_dir(follow_symlinks=False):
+            continue
+        for entry in os.scandir(session.path):
+            try:
+                if _newest_change(entry.path) >= cutoff:
+                    kept += 1
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    size = _size(entry.path)
+                    shutil.rmtree(entry.path)
+                else:
+                    size = entry.stat(follow_symlinks=False).st_size
+                    os.remove(entry.path)
+                removed += 1
+                freed += size
+            except OSError:
+                logger.warning("export clean-up: could not remove %s", entry.path, exc_info=True)
+    logger.warning("[jobs-cleanup] exports older than %g days: removed %d, freed %.2f GB; kept %d",
+                   EXPORT_KEEP_DAYS, removed, freed / 1e9, kept)
+    return {"removed": removed, "freed_gb": round(freed / 1e9, 2), "kept": kept}
+
+
 def run_if_due() -> Optional[dict]:
     """Call often (every minute); cleans once per night at CLEANUP_HOUR_UTC."""
     global _last_run_date
@@ -173,6 +214,10 @@ def run_if_due() -> Optional[dict]:
         clean_test_logs()
     except Exception:
         logger.warning("[jobs-cleanup] test logs skipped tonight", exc_info=True)
+    try:
+        clean_exports()
+    except Exception:
+        logger.warning("[jobs-cleanup] exports skipped tonight", exc_info=True)
     try:
         return clean()
     except Exception:
