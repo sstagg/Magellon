@@ -1,5 +1,5 @@
 import {Routes, Route, Navigate,} from "react-router-dom";
-import {MainWebTemplate} from "../layouts/WebLayout/MainWebTemplate.tsx";
+// import {MainWebTemplate} from "../layouts/WebLayout/MainWebTemplate.tsx";  // web pages switched off for now
 import {PanelTemplate} from "../layouts/PanelLayout/PanelTemplate.tsx";
 import {PageNotFoundView} from "../layouts/PageNotFoundView.tsx";
 import LoginPageView from "../../features/auth/ui/LoginPageView.tsx";
@@ -11,6 +11,8 @@ import { ProtectedRoute } from "./guards/ProtectedRoute.tsx";
 
 const AppRoutes = () => {
     const { isAuthenticated, loading } = useAuth();
+    // Where the site starts: the login page, or the images once signed in.
+    const start = isAuthenticated ? '/en/panel/images' : '/en/account/';
 
     // Show loading screen while checking authentication status
     if (loading) {
@@ -35,7 +37,7 @@ const AppRoutes = () => {
                 path="/"
                 element={
                     <Navigate
-                        to={isAuthenticated ? '/en/panel/images' : '/en/web/home'}
+                        to={start}
                         replace
                     />
                 }
@@ -44,8 +46,11 @@ const AppRoutes = () => {
             {/* 404 Page */}
             <Route path="404" element={<PageNotFoundView />} />
 
-            {/* WEB AREA - Public routes (no authentication required) */}
+            {/* WEB AREA - public home/about/contact pages: switched off for now; the site starts at the login page.
+                Old links to them go to the start (login, or the images once signed in). To bring them back, restore this route:
             <Route path="/:lang/web/*" element={<MainWebTemplate />} />
+            */}
+            <Route path="/:lang/web/*" element={<Navigate to={start} replace />} />
 
             {/* ACCOUNT AREA - Authentication routes */}
             <Route

@@ -157,7 +157,7 @@ const LoginPageView: React.FC = () => {
                     zIndex: 0
                 }}
             />
-            {/* Home Button */}
+            {/* Home button: the web home page is switched off for now.
             <Box sx={{ position: 'absolute', top: 24, left: 24, zIndex: 10 }}>
                 <Button
                     startIcon={<Home />}
@@ -173,6 +173,7 @@ const LoginPageView: React.FC = () => {
                     Back to Home
                 </Button>
             </Box>
+            */}
             <Container maxWidth="lg" sx={{ position: 'relative', zIndex: 1 }}>
                 <Box sx={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                     {/* Left Side - Branding and Features */}
@@ -513,6 +514,7 @@ const LoginPageView: React.FC = () => {
                                             </Typography>
 
                                             <Box sx={{ display: 'flex', justifyContent: 'center', gap: 2 }}>
+                                                {/* Contact Support: the web contact page is switched off for now.
                                                 <Link
                                                     component="button"
                                                     type="button"
@@ -532,6 +534,7 @@ const LoginPageView: React.FC = () => {
                                                 <Typography variant="body2" sx={{
                                                     color: "text.disabled"
                                                 }}>•</Typography>
+                                                */}
                                                 <Link
                                                     href="mailto:admin@magellon.org"
                                                     sx={{
