@@ -213,10 +213,10 @@ export const LeginonImportComponent = () => {
             if (!gainsFile && data.gain_path.trim()) {
                 formData.append('gain_path', data.gain_path);
             }
-            formData.append('if_do_subtasks', String(data.if_do_subtasks));
+            // formData.append('if_do_subtasks', String(data.if_do_subtasks));  // hidden for now (see the form)
             formData.append('copy_images', String(data.copy_images));
             formData.append('copy_frames', String(data.copy_frames));
-            formData.append('retries', String(data.retries));
+            // formData.append('retries', String(data.retries));  // hidden for now (see the form)
             if (String(data.total_dose).trim()) {
                 formData.append('total_dose', String(data.total_dose).trim());
             }
@@ -387,6 +387,8 @@ export const LeginonImportComponent = () => {
                         })} />
                 </Grid>
 
+                {/* Hidden for now: the backend ignores both. Retries isn't used anywhere, and every
+                    import runs its processing whatever "If Do Subtasks" says (the import route drops it).
                 <Grid size={6}>
                     <FormControl fullWidth>
                         <TextField
@@ -418,6 +420,7 @@ export const LeginonImportComponent = () => {
                         label={"If Do Subtasks"}
                     />
                 </Grid>
+                */}
 
                 <Grid size={12}>
                     <FormControlLabel
