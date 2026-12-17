@@ -56,6 +56,7 @@ async def list_all_jobs(plugin_id: Optional[str] = None, limit: int = 100):
     jobs = job_manager.list_jobs(plugin_id=plugin_id, limit=limit)
     _add_task_progress(jobs)
     _add_session_names(jobs)
+    _add_plugin_labels(jobs)
     if plugin_id is None:
         # Imports still waiting in the queue, or still reading their session,
         # have no job row yet; list them too so the Jobs panel shows the
@@ -72,6 +73,26 @@ async def list_all_jobs(plugin_id: Optional[str] = None, limit: int = 100):
         _add_owner_names(waiting)
         jobs = waiting + jobs
     return jobs
+
+
+# Batch picking jobs are all filed under one plugin id (from when the
+# template picker was the only picker); the picker that really runs is in
+# their settings.
+_PICKER_NAMES = {"topaz-particle-picking": "Topaz", "topaz": "Topaz",
+                 "template-picker": "Template picker", "template": "Template picker"}
+
+
+def _add_plugin_labels(jobs: list) -> None:
+    """What to show for each job's plugin in the Jobs panel."""
+    for job in jobs:
+        backend = (job.get("settings") or {}).get("backend") if isinstance(job.get("settings"), dict) else None
+        if backend:
+            job["plugin_label"] = "Particle picking: " + _PICKER_NAMES.get(backend, backend)
+        elif job.get("plugin_id") == "particle-picking/template-picker":
+            # Older runs didn't record their picker: don't guess one.
+            job["plugin_label"] = "Particle picking"
+        else:
+            job["plugin_label"] = job.get("plugin_id")
 
 
 def _add_session_names(jobs: list) -> None:

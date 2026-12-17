@@ -38,7 +38,7 @@ import {
 import type ImageInfoDto from "../../../entities/image/types.ts";
 import { settings } from "../../../shared/config/settings.ts";
 import ImageViewer from "./ImageViewer.tsx";
-import { useImageParticlePickings, useUpdateParticlePicking } from "../../../features/particle-picking/api/ParticlePickingRestService.ts";
+import { fetchImageShape, useImageParticlePickings, useUpdateParticlePicking } from "../../../features/particle-picking/api/ParticlePickingRestService.ts";
 import type { ParticlePickingDto } from "../../../entities/particle-picking/types.ts";
 import { useFetchImageCtfInfo } from "../../../features/ctf-analysis/api/CtfRestService.ts";
 import MetadataExplorer from "./MetadataExplorer.tsx";
@@ -69,6 +69,19 @@ export const ImageInspector: React.FC<SoloImageViewerProps> = ({ selectedImage }
 
     // Detection overlay — populated by ImageDetectionToolbar after a job completes
     const [detectionOverlay, setDetectionOverlay] = useState<DetectionResult | null>(null);
+
+    // The full image's size and Å per pixel, for the ruler (from the backend).
+    const [measure, setMeasure] = useState<{ imageShape: [number, number]; angstromPerPixel?: number | null } | null>(null);
+    useEffect(() => {
+        const oid = selectedImage?.oid;
+        let current = true;
+        setMeasure(null);
+        if (!oid) return;
+        fetchImageShape(String(oid))
+            .then((info) => { if (current) setMeasure({ imageShape: info.image_shape, angstromPerPixel: info.angstrom_per_pixel }); })
+            .catch(() => { /* the ruler falls back to screen pixels */ });
+        return () => { current = false; };
+    }, [selectedImage?.oid]);
 
     // UI state
     const [imageError, setImageError] = useState<string | null>(null);
@@ -454,6 +467,7 @@ export const ImageInspector: React.FC<SoloImageViewerProps> = ({ selectedImage }
                                         onScaleChange={setScale}
                                         pan={pan}
                                         onPanChange={setPan}
+                                        measure={measure}
                                     />
                                     <Slider
                                         size="small"

@@ -169,7 +169,7 @@ export const JobsPanel: React.FC = () => {
                                             display: "block",
                                             fontSize: '0.6rem'
                                         }}>
-                                        {job.plugin_id}
+                                        {job.plugin_label || job.plugin_id}
                                     </Typography>
                                 )}
                                 {job.owner_name && (

@@ -157,8 +157,12 @@ def get_image_shape(
             rows, cols = int(mrc.header.ny), int(mrc.header.nx)
         # Circle sizes for drawing picks, in the image's pixels: a default
         # (15 px on a 1024-wide picture) and the most the size slider allows.
+        # Å per pixel of this image (camera pixel × binning), for measuring on
+        # it; None when the image has no pixel size.
+        apix = (round(float(image.pixel_size) * (image.binning_x or 1) * 1e10, 4)
+                if image.pixel_size else None)
         return {"image_shape": [rows, cols], "default_radius": max(1, round(cols / 1024 * 15)),
-                "max_radius": max(64, round(cols / 8))}
+                "max_radius": max(64, round(cols / 8)), "angstrom_per_pixel": apix}
     except (OSError, TypeError, ValueError):
         raise HTTPException(status_code=404, detail="The image file could not be read")
 

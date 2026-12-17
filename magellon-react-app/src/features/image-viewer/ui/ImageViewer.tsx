@@ -20,6 +20,9 @@ interface ImageViewerProps {
     pan?: { x: number; y: number };
     onPanChange?: (pan: { x: number; y: number }) => void;
     detectionOverlay?: DetectionResult | null;
+    /** The full image's [rows, cols] and Å per pixel, so the ruler can measure
+     *  in Å. Without it the ruler shows pixels of the on-screen box. */
+    measure?: { imageShape: [number, number]; angstromPerPixel?: number | null } | null;
 }
 
 const ZOOM_MIN = 0.25;
@@ -253,6 +256,7 @@ const ImageViewer: React.FC<ImageViewerProps> = ({
                                                      pan = { x: 0, y: 0 },
                                                      onPanChange,
                                                      detectionOverlay,
+                                                     measure,
                                                  }) => {
     const [circles, setCircles] = useState<Point[]>([]);
     const [hoverState, setHoverState] = useState<HoverState | null>(null);
@@ -334,6 +338,20 @@ const ImageViewer: React.FC<ImageViewerProps> = ({
         const dy = point2.y - point1.y;
         return Math.sqrt(dx * dx + dy * dy);
     };
+
+    // The ruler's points are in the box's own units: the picture is drawn to
+    // fit the width x height box, so one box unit is cols / (drawn width)
+    // pixels of the full image, whatever the zoom or window size.
+    const rulerLabel = (boxDistance: number): string => {
+        const [rows, cols] = measure?.imageShape ?? [0, 0];
+        if (!rows || !cols) return `${boxDistance.toFixed(1)} px`;
+        const imagePixels = boxDistance / Math.min(width / cols, height / rows);
+        const apix = measure?.angstromPerPixel;
+        return apix && apix > 0
+            ? `${Math.round(imagePixels * apix).toLocaleString()} Å`
+            : `${Math.round(imagePixels).toLocaleString()} px`;
+    };
+    const ruler = circles.length === 2 ? rulerLabel(calculateDistance(circles[0], circles[1])) : '';
 
     const handleSvgClick = (event: React.MouseEvent<SVGElement>) => {
         const svg = event.currentTarget as unknown as SVGSVGElement;
@@ -513,9 +531,9 @@ const ImageViewer: React.FC<ImageViewerProps> = ({
 
                         {/* Background for text */}
                         <rect
-                            x={calculateMidpoint(circles[0], circles[1]).x - 40}
+                            x={calculateMidpoint(circles[0], circles[1]).x - (ruler.length * 10 + 12) / 2}
                             y={calculateMidpoint(circles[0], circles[1]).y - 25}
-                            width="80"
+                            width={ruler.length * 10 + 12}
                             height="25"
                             fill="black"
                             opacity={0.7}
@@ -532,7 +550,7 @@ const ImageViewer: React.FC<ImageViewerProps> = ({
                             fontWeight="bold"
                             fontFamily="monospace"
                         >
-                            {calculateDistance(circles[0], circles[1])?.toFixed(1)} px
+                            {ruler}
                         </text>
                     </g>
                 )}

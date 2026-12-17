@@ -5,6 +5,8 @@ export type JobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancell
 export interface Job {
     job_id: string;
     plugin_id?: string;
+    /** What to show for the plugin (e.g. which picker a picking job runs). */
+    plugin_label?: string | null;
     name: string;
     status: JobStatus;
     progress?: number;
