@@ -52,7 +52,12 @@ start an import, look at the first few minutes of results, then press
 
 ## For developers
 
-Two branches: `testing` (this test copy) and `main` (the live site).
+Step-by-step guide, including working with Claude Code or Codex:
+[Documentation/TESTING-BRANCH.md](../../Documentation/TESTING-BRANCH.md).
+
+Two branches: `testing` (this test copy) and `hpc-gpu-deployment` (the live
+site, updated by Puneeth once a change works here). The `promote.sh` release
+flow below expects `main`; it isn't in use yet.
 
 ```
 git switch testing && git pull --rebase     # start from the latest
