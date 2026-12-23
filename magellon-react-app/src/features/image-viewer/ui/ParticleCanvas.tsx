@@ -29,6 +29,12 @@ interface ParticleCanvasProps {
     sam2MaskPolygon?: number[][];
     /** Show loading spinner overlay while SAM2 is running. */
     isSam2Loading?: boolean;
+    /** Other layers drawn faintly for comparison; not editable. */
+    overlays?: { oid: string; color: string; points: Point[] }[];
+    /** Name of the layer being edited, shown when hovering a pick. */
+    layerName?: string;
+    /** Ångström per image unit, for the ruler and scale bar. */
+    pixelSize?: number;
 }
 
 const MINI_W = 150;
@@ -68,6 +74,9 @@ export const ParticleCanvas: React.FC<ParticleCanvasProps> = ({
     onSam2Click,
     sam2MaskPolygon = [],
     isSam2Loading = false,
+    overlays = [],
+    layerName,
+    pixelSize,
 }) => {
     const svgRef = useRef<SVGSVGElement>(null);
     const minimapRef = useRef<HTMLCanvasElement>(null);
@@ -80,6 +89,11 @@ export const ParticleCanvas: React.FC<ParticleCanvasProps> = ({
 
     // Hover ring cursor tracking
     const [cursorPos, setCursorPos] = useState<{ x: number; y: number } | null>(null);
+
+    // Ruler (measure a distance) and Move (drag a pick)
+    const [ruler, setRuler] = useState<{ start: Point; end: Point; active: boolean } | null>(null);
+    const [moving, setMoving] = useState<string | null>(null);
+    useEffect(() => { if (tool !== 'ruler') setRuler(null); }, [tool]);
 
     // Lasso selection
     const [isLassoing, setIsLassoing] = useState(false);
@@ -165,6 +179,11 @@ export const ParticleCanvas: React.FC<ParticleCanvasProps> = ({
         } else if (tool === 'lasso') {
             setIsLassoing(true);
             setLassoPath([point]);
+        } else if (tool === 'ruler') {
+            setRuler({ start: point, end: point, active: true });
+        } else if (tool === 'move') {
+            const hit = findParticleAt(point);
+            if (hit?.id) setMoving(hit.id);
         }
     };
 
@@ -181,6 +200,8 @@ export const ParticleCanvas: React.FC<ParticleCanvasProps> = ({
             setBoxSelection((prev) => (prev ? { ...prev, end: point } : null));
         } else if (isLassoing) {
             setLassoPath((prev) => [...prev, point]);
+        } else if (ruler?.active) {
+            setRuler((prev) => (prev ? { ...prev, end: point } : null));
         }
     };
 
@@ -191,6 +212,11 @@ export const ParticleCanvas: React.FC<ParticleCanvasProps> = ({
     const handleMouseUp = () => {
         setIsPanning(false);
         setDragStart(null);
+        if (ruler?.active) setRuler((prev) => (prev ? { ...prev, active: false } : null));
+        if (moving && cursorPos) {
+            onParticlesUpdate(particles.map((p) => (p.id === moving ? { ...p, x: cursorPos.x, y: cursorPos.y } : p)));
+        }
+        setMoving(null);
 
         if (boxSelection) {
             const minX = Math.min(boxSelection.start.x, boxSelection.end.x);
@@ -234,6 +260,9 @@ export const ParticleCanvas: React.FC<ParticleCanvasProps> = ({
         const point = getSVGPoint(e);
 
         switch (tool) {
+            case 'ruler':
+            case 'move':
+                break;
             case 'add':
                 addParticle(point);
                 break;
@@ -303,8 +332,9 @@ export const ParticleCanvas: React.FC<ParticleCanvasProps> = ({
     const viewBox = `${-pan.x / zoom} ${-pan.y / zoom} ${width / zoom} ${height / zoom}`;
 
     const cursorStyle =
-        tool === 'add' ? 'crosshair' :
-        tool === 'move' || tool === 'pan' ? 'move' :
+        tool === 'add' || tool === 'ruler' ? 'crosshair' :
+        tool === 'move' ? (moving ? 'grabbing' : 'grab') :
+        tool === 'pan' ? 'move' :
         tool === 'lasso' ? 'crosshair' :
         tool === 'sam2' ? (isSam2Loading ? 'wait' : 'crosshair') :
         tool === 'select' ? 'pointer' :
@@ -347,9 +377,29 @@ export const ParticleCanvas: React.FC<ParticleCanvasProps> = ({
                     <image href={authenticatedImageUrl} width={width} height={height} />
                 ) : null}
 
+                {/* Other layers, faint, for comparison */}
+                {overlays.map((layer) => (
+                    <g key={layer.oid} style={{ pointerEvents: 'none' }} opacity={0.55}>
+                        {layer.points.map((p, i) => (
+                            <circle
+                                key={p.id ?? i}
+                                cx={p.x}
+                                cy={p.y}
+                                r={pointRadius(p, particleRadius)}
+                                fill="none"
+                                stroke={layer.color}
+                                strokeWidth={1.5}
+                                strokeDasharray="4 3"
+                                vectorEffect="non-scaling-stroke"
+                            />
+                        ))}
+                    </g>
+                ))}
+
                 {/* Particles */}
                 <g>
-                    {particles.map((particle) => {
+                    {particles.map((original) => {
+                        const particle = original.id === moving && cursorPos ? { ...original, x: cursorPos.x, y: cursorPos.y } : original;
                         const particleClass = particleClasses.find((c) => c.id === particle.class);
                         if (!particleClass?.visible) return null;
                         const radius = pointRadius(particle, particleRadius);
@@ -474,6 +524,15 @@ export const ParticleCanvas: React.FC<ParticleCanvasProps> = ({
                         style={{ pointerEvents: 'none' }}
                     />
                 )}
+                {/* Ruler */}
+                {ruler && (
+                    <g style={{ pointerEvents: 'none' }}>
+                        <line x1={ruler.start.x} y1={ruler.start.y} x2={ruler.end.x} y2={ruler.end.y}
+                            stroke="#fbbf24" strokeWidth={2} vectorEffect="non-scaling-stroke" />
+                        <circle cx={ruler.start.x} cy={ruler.start.y} r={4 / zoom} fill="#fbbf24" />
+                        <circle cx={ruler.end.x} cy={ruler.end.y} r={4 / zoom} fill="#fbbf24" />
+                    </g>
+                )}
             </svg>
 
             {/* SAM2 loading spinner */}
@@ -491,6 +550,85 @@ export const ParticleCanvas: React.FC<ParticleCanvasProps> = ({
                     <style>{`@keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }`}</style>
                 </div>
             )}
+
+            {/* Ruler length and scale bar, in Ångström */}
+            {(() => {
+                const svg = svgRef.current;
+                const ctm = svg?.getScreenCTM();
+                if (!svg || !ctm || !pixelSize) return null;
+                const box = svg.getBoundingClientRect();
+                const unitsPerScreenPx = 1 / ctm.a;
+                const aPerScreenPx = unitsPerScreenPx * pixelSize;
+                const nice = [10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000];
+                const barA = nice.reduce((best, v) => (Math.abs(v / aPerScreenPx - 110) < Math.abs(best / aPerScreenPx - 110) ? v : best), nice[0]);
+                const barPx = barA / aPerScreenPx;
+                const label = (a: number) => (a >= 1000 ? `${(a / 10).toLocaleString()} nm` : `${Math.round(a)} Å`);
+                let rulerLabel: React.ReactNode = null;
+                if (ruler) {
+                    const dx = ruler.end.x - ruler.start.x, dy = ruler.end.y - ruler.start.y;
+                    const lengthA = Math.sqrt(dx * dx + dy * dy) * pixelSize;
+                    const pt = svg.createSVGPoint(); pt.x = ruler.end.x; pt.y = ruler.end.y;
+                    const sp = pt.matrixTransform(ctm);
+                    rulerLabel = (
+                        <div role="status" data-testid="ruler-length" style={{
+                            position: 'absolute', left: Math.min(sp.x - box.left + 10, box.width - 120), top: Math.max(sp.y - box.top - 30, 4),
+                            padding: '3px 8px', borderRadius: 6, background: 'rgba(15,23,42,0.92)', color: '#fde68a',
+                            border: '1px solid #a16207', fontSize: 13, fontWeight: 600, pointerEvents: 'none', whiteSpace: 'nowrap',
+                        }}>{Math.round(lengthA)} Å</div>
+                    );
+                }
+                return (
+                    <>
+                        {rulerLabel}
+                        <div data-testid="scale-bar" style={{
+                            position: 'absolute', right: 12, bottom: 12, padding: '4px 8px 6px', borderRadius: 6,
+                            background: 'rgba(15,23,42,0.75)', color: '#f1f5f9', fontSize: 11, pointerEvents: 'none', textAlign: 'center',
+                        }}>
+                            <div>{label(barA)}</div>
+                            <div style={{ width: barPx, height: 4, background: '#f1f5f9', marginTop: 3, borderRadius: 1 }} />
+                        </div>
+                    </>
+                );
+            })()}
+
+            {/* Hovered pick: its layer, score and class */}
+            {(() => {
+                const hovered = hoveredParticle ? particles.find((p) => p.id === hoveredParticle) : null;
+                const svg = svgRef.current;
+                const ctm = svg?.getScreenCTM();
+                if (!hovered || !svg || !ctm) return null;
+                const pt = svg.createSVGPoint();
+                pt.x = hovered.x;
+                pt.y = hovered.y;
+                const screen = pt.matrixTransform(ctm);
+                const box = svg.getBoundingClientRect();
+                const cls = particleClasses.find((c) => c.id === (hovered.class || '1'));
+                const score = typeof hovered.score === 'number'
+                    ? `score ${hovered.score.toFixed(2)}`
+                    : typeof hovered.confidence === 'number' && hovered.type === 'auto'
+                        ? `confidence ${Math.round(hovered.confidence * 100)}%` : null;
+                const parts = [layerName, hovered.type === 'auto' ? 'automatic' : 'manual', score, cls?.name].filter(Boolean);
+                return (
+                    <div
+                        role="status"
+                        style={{
+                            position: 'absolute',
+                            left: Math.min(screen.x - box.left + 14, box.width - 220),
+                            top: Math.max(screen.y - box.top - 34, 4),
+                            padding: '4px 8px',
+                            borderRadius: 6,
+                            background: 'rgba(15,23,42,0.92)',
+                            border: '1px solid rgba(148,163,184,0.4)',
+                            color: '#e5e9f2',
+                            fontSize: 12,
+                            whiteSpace: 'nowrap',
+                            pointerEvents: 'none',
+                        }}
+                    >
+                        {parts.join(' · ')}
+                    </div>
+                );
+            })()}
 
             {/* Minimap overlay — bottom-left, pointer-events off so it doesn't block canvas */}
             <canvas

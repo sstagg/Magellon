@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import type { Dispatch, SetStateAction } from 'react';
-import { imagePixelSizeFor, templatePixelSizeFor } from './pluginPresets.ts';
+import { fetchPixelSize } from './pluginPresets.ts';
 
 interface UseTestImagePickerArgs {
     pluginId: string;
@@ -30,23 +30,18 @@ export const useTestImagePicker = ({
 
     const handlePickImage = (path: string) => {
         setPickedPath(path);
-        setValues((prev) => {
-            const next = { ...prev };
-            if (imagePathField) next[imagePathField] = path;
-            const apix = imagePixelSizeFor(pluginId, path);
-            if (apix != null) next['image_pixel_size'] = apix;
-            return next;
+        setValues((prev) => (imagePathField ? { ...prev, [imagePathField]: path } : prev));
+        fetchPixelSize('image', [path]).then((apix) => {
+            if (apix != null) setValues((prev) => ({ ...prev, image_pixel_size: apix }));
         });
     };
 
     const handlePickTemplates = (paths: string[]) => {
         if (!templatePathsField) return;
-        setValues((prev) => {
-            const replaced = Array.from(new Set(paths));
-            const next: Record<string, unknown> = { ...prev, [templatePathsField]: replaced };
-            const apix = templatePixelSizeFor(pluginId, paths);
-            if (apix != null) next['template_pixel_size'] = apix;
-            return next;
+        const replaced = Array.from(new Set(paths));
+        setValues((prev) => ({ ...prev, [templatePathsField]: replaced }));
+        fetchPixelSize('template', replaced).then((apix) => {
+            if (apix != null) setValues((prev) => ({ ...prev, template_pixel_size: apix }));
         });
     };
 

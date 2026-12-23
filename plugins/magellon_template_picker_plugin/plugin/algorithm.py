@@ -94,7 +94,10 @@ def pick_particles(
         if tmpl.shape[0] > normalized_image.shape[0] or tmpl.shape[1] > normalized_image.shape[1]:
             raise ValueError(f"template #{template_index} is larger than image")
 
-        start_angle, end_angle, step_angle = angle_ranges[template_index - 1]
+        angle_range = angle_ranges[template_index - 1]
+        if isinstance(angle_range, dict):   # the input model sends {start, end, step}
+            angle_range = (angle_range["start"], angle_range["end"], angle_range["step"])
+        start_angle, end_angle, step_angle = angle_range
         score_map, raw_map, angle_map, norm_map = _match_template(
             image=normalized_image,
             template=tmpl,

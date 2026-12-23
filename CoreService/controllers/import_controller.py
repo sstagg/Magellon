@@ -1,9 +1,11 @@
 import os
+import re
 import logging
+from typing import Optional
 import uuid
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Depends, BackgroundTasks
+from fastapi import APIRouter, HTTPException, Depends, BackgroundTasks, Query
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 
@@ -54,6 +56,28 @@ def _resolve_gpfs_path(path: str) -> str:
             suffix = normalized.removeprefix("/gpfs").lstrip("/")
             return os.path.normpath(os.path.join(gpfs_root, suffix))
     return path
+
+
+def gpfs_path_from_input(text: Optional[str]) -> str:
+    """A folder or file the user typed (or chose) below the GPFS root, as this
+    container sees it; '' when nothing is left. Accepts the host's root
+    (e.g. /gpfs/research/stagg/...), /gpfs/..., or a path below the root, and
+    tidies backslashes, doubled slashes and spaces around slashes (spaces
+    inside a folder name are kept). Refuses a path that leaves the root."""
+    path = (text or "").strip().replace("\\", "/")
+    path = re.sub(r"\s*/\s*", "/", path)
+    path = re.sub(r"/{2,}", "/", path)
+    host_root = (os.environ.get("GPFS_PATH") or "/gpfs").rstrip("/")
+    for root in (host_root, "/gpfs", host_root.lstrip("/"), "gpfs"):
+        if root and (path == root or path.startswith(root + "/")):
+            path = path[len(root):]
+            break
+    relative = path.strip("/")
+    if not relative:
+        return ""
+    if os.path.normpath(relative).split("/")[0] == "..":
+        raise HTTPException(status_code=422, detail=f"Not a folder below the GPFS root: {text}")
+    return _resolve_gpfs_path("/gpfs/" + relative)
 
 
 def _run_magellon_import(
@@ -238,6 +262,7 @@ def import_directory(
 
 @import_router.get("/jobs/active")
 def get_active_job(
+    all_users: bool = Query(False, description="Everyone's imports (administrators only)"),
     db_session: Session = Depends(get_db),
     user_id: UUID = Depends(get_current_user_id),
 ):
@@ -249,7 +274,7 @@ def get_active_job(
     # The user's own imports (it used to return anyone's, so a member opening
     # the import page could be shown someone else's progress). The top-level
     # fields are the newest; "jobs" lists all of them for the top-bar chips.
-    rows = import_queue.all_active_for_user(user_id)
+    rows = import_queue.all_active_for_user(None if all_users and _is_admin(user_id) else user_id)
     if not rows:
         raise HTTPException(status_code=404, detail="No active import job")
     jobs = [{"job_id": row.id, "name": import_queue.job_name(row.kind, row.label),
@@ -360,6 +385,11 @@ def stop_import(job_id: str, user_id: UUID = Depends(get_current_user_id)):
         pass  # stopped before it created its job
     except Exception:
         logger.warning("[import-stop] job=%s: cancel message not sent", job_id, exc_info=True)
+    # With no other import queued or running, everything waiting for CTF /
+    # MotionCor is this import's: drop it now. (Otherwise the plugins skip
+    # this import's tasks as they reach them, by job id.)
+    if not any(import_queue.stats()[k] for k in ("running", "waiting")):
+        _purge_import_task_queues(job_id)
 
     deleted = None
     session = session_deletion.find_session(row.label) if row.label else None
@@ -451,6 +481,45 @@ def cancel_queued_import(
     import_runners.cleanup(job_id)
     logger.warning("[import-queue] job=%s cancelled by %s", job_id, user_id)
     return {"job_id": job_id, "status": "cancelled"}
+
+
+def _step_results(db_session, job_id) -> list:
+    """Per plugin step: results back, failures and the commonest reason."""
+    try:
+        from plugins.controller_jobs import import_step_results
+        return import_step_results(db_session, job_id)
+    except Exception:
+        logger.debug("step results unavailable for %s", job_id, exc_info=True)
+        return []
+
+
+def _latest_step_counts(job_id) -> dict:
+    """The import's latest per-step counters (``step_counts`` / ``step_totals``)."""
+    from core.socketio_server import _step_progress_cache
+    data = _step_progress_cache.get(str(job_id)) or {}
+    return {key: data[key] for key in ("step_counts", "step_totals") if key in data}
+
+
+def _purge_import_task_queues(job_id) -> None:
+    """Empty the CTF and MotionCor task queues (only imports use them)."""
+    from config import app_settings
+    from magellon_sdk.bus.binders.rmq._client import RabbitmqClient
+
+    settings = app_settings.rabbitmq_settings
+    client = RabbitmqClient(settings)
+    try:
+        client.connect()
+        for queue in (settings.CTF_QUEUE_NAME or "ctf_tasks_queue",
+                      settings.MOTIONCOR_QUEUE_NAME or "motioncor_tasks_queue"):
+            removed = client.channel.queue_purge(queue=queue).method.message_count
+            logger.warning("[import-stop] job=%s: removed %d waiting task(s) from %s", job_id, removed, queue)
+    except Exception:
+        logger.warning("[import-stop] job=%s: could not empty the plugin queues", job_id, exc_info=True)
+    finally:
+        try:
+            client.close_connection()
+        except Exception:
+            pass
 
 
 @import_router.get("/job/{job_id}/summary")
@@ -555,11 +624,18 @@ def get_job_summary(
             from collections import Counter
             grouped = Counter((f.get("step"), f.get("reason")) for f in processed["failed_tasks"].values())
             problems = [{"step": st, "reason": rs, "count": n} for (st, rs), n in grouped.most_common()]
+        from services.import_progress_math import overall_percent, problem_count, seconds_left
+        step_info = _latest_step_counts(job_id)
         return {
             "job_id": job_id,
             "name": job.name,
             "status": job_status,
             "derived_status": derived_status,
+            # Worked out here for the progress window (services/import_progress_math.py).
+            "overall_percent": overall_percent(step_info.get("step_counts"), step_info.get("step_totals"), terminal, total),
+            "task_percent": round(terminal / total * 100) if total > 0 else 0,
+            "problem_count": problem_count(problems or [], totals),
+            "eta_seconds": seconds_left(job_id, terminal, total, job.created_date) if derived_status == "running" else None,
             "error": processed.get("error"),
             "warning": processed.get("warning"),
             "problems": problems or [],
@@ -569,6 +645,8 @@ def get_job_summary(
             "totals": totals,
             "by_category": by_category,
             "created_at": job.created_date.isoformat() if job.created_date else None,
+            **step_info,
+            "step_results": _step_results(db_session, job_id),
         }
 
     except HTTPException:

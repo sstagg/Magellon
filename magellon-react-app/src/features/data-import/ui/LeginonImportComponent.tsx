@@ -1,40 +1,49 @@
-import {Button, Checkbox, FormControl, FormControlLabel, Box, InputAdornment, TextField, Typography} from "@mui/material";
+import {Alert, Button, Checkbox, FormControl, FormControlLabel, Box, InputAdornment, TextField, Typography} from "@mui/material";
 
 import {useEffect, useState} from "react";
-import {useForm} from "react-hook-form";
-import {Cached, CalendarMonthOutlined, AttachFile} from "@mui/icons-material";
+import {useForm, UseFormRegisterReturn} from "react-hook-form";
+import {Cached, CalendarMonthOutlined, AttachFile, FolderOpen} from "@mui/icons-material";
 import Grid from '@mui/material/Grid';
 import getAxiosClient from '../../../shared/api/AxiosClient.ts';
 import { settings } from '../../../shared/config/settings.ts';
 import { useImportJobProgress } from "../lib/useImportJobProgress.ts";
 import { ImportProgressDialog } from "./ImportProgressDialog.tsx";
+import { PathBrowseDialog } from "./PathBrowseDialog.tsx";
 import { useSessionNameCheck } from "../lib/useSessionNameCheck.ts";
 import { apiErrorMessage } from '../../../shared/api/apiError.ts';
 
 const apiClient = getAxiosClient(settings.ConfigData.SERVER_API_URL);
 
 
-// The user gives the session's data folder (holding original/, frames/ and
-// gains/) and its Leginon session name; the new Magellon session takes the
+// The user gives the session's images folder, its frames (movies) folder and
+// gain file (a path, or uploaded), and its Leginon session name; the new Magellon session takes the
 // Leginon name unless a custom name is typed (one name, one import). The Leginon DB
 // connection is server config (LEGINON_DB_* in Docker/.env), not a form field.
 interface ILeginonImportForm {
     magellon_project_name: string;
-    data_directory: string;
+    images_directory: string;
+    frames_directory: string;
+    gain_path: string;
     session_name: string;
     magellon_session_name: string;
     if_do_subtasks: boolean;
     copy_images: boolean;
+    copy_frames: boolean;
     retries: number;
+    total_dose: string;
 }
 const defaultValues: ILeginonImportForm = {
     magellon_project_name: "Leginon",
-    data_directory: "",
+    images_directory: "",
+    frames_directory: "",
+    gain_path: "",
     session_name: "",
     magellon_session_name: "",
     if_do_subtasks: false,
     copy_images: false,
+    copy_frames: false,
     retries: 0,
+    total_dose: "",
 };
 
 // Host directory the backend mounts at /gpfs (e.g. /gpfs/research/stagg).
@@ -64,11 +73,73 @@ const toServerPath = (input: string): string => {
     return relative ? `/gpfs/${relative}` : '/gpfs';
 };
 
+/** A path below the GPFS root, typed or chosen with Browse; the root is shown
+ *  in front and the full path below. */
+const PathField = ({ label, placeholder, help, value, error, disabled, mode, onBrowse, registration }: {
+    label: string;
+    placeholder: string;
+    help: string;
+    value: string;
+    error?: string;
+    disabled?: boolean;
+    mode: "folder" | "file";
+    onBrowse: (relativePath: string) => void;
+    registration: UseFormRegisterReturn;
+}) => {
+    const [browsing, setBrowsing] = useState(false);
+    const current = toServerPath(value);
+    return (
+        <FormControl fullWidth>
+            <TextField
+                label={label}
+                variant="filled"
+                margin="dense"
+                placeholder={placeholder}
+                disabled={disabled}
+                {...registration}
+                error={!!error}
+                helperText={error ?? (toRelativePath(value) ? `${help}. Full path: ${GPFS_HOST_ROOT}/${toRelativePath(value)}` : help)}
+                slotProps={{
+                    inputLabel: { shrink: true },
+                    input: {
+                        startAdornment: (
+                            <InputAdornment position="start">{GPFS_HOST_ROOT}/</InputAdornment>
+                        ),
+                        endAdornment: (
+                            <InputAdornment position="end">
+                                <Button size="small" startIcon={<FolderOpen />} disabled={disabled}
+                                        onClick={() => setBrowsing(true)}>
+                                    Browse
+                                </Button>
+                            </InputAdornment>
+                        ),
+                    }
+                }} />
+            <PathBrowseDialog
+                open={browsing}
+                mode={mode}
+                title={`Choose the ${label.replace(/ \(optional\)$/i, '').toLowerCase()}`}
+                startPath={mode === "file" && toRelativePath(value) ? current.split('/').slice(0, -1).join('/') : current}
+                onClose={() => setBrowsing(false)}
+                onChoose={(path) => onBrowse(toRelativePath(path))} />
+        </FormControl>
+    );
+};
+
+const FOLDER_FIELDS = ['images_directory', 'frames_directory', 'gain_path'] as const;
+type FolderField = typeof FOLDER_FIELDS[number];
+
+const FOLDER_LABELS: Record<FolderField, string> = {
+    images_directory: 'images folder',
+    frames_directory: 'frames folder',
+    gain_path: 'gain file',
+};
+
 const SESSION_NAME_RULE = (value: string) =>
     !/[\\/\s]/.test(value.trim()) || 'Use a name without slashes or spaces';
 
 export const LeginonImportComponent = () => {
-    const { handleSubmit, register, setValue, watch, formState: { errors } } = useForm<ILeginonImportForm>({
+    const { handleSubmit, register, setValue, trigger, watch, formState: { errors } } = useForm<ILeginonImportForm>({
         mode: 'onChange',
         defaultValues
     });
@@ -81,14 +152,53 @@ export const LeginonImportComponent = () => {
     // Only while the request is in flight: imports queue, so more can be
     // started while others run.
     const isSubmitting = progress.status === "scheduling";
-    const dataDirectory = watch('data_directory');
+    const imagesDirectory = watch('images_directory');
+    const framesDirectory = watch('frames_directory');
+    const gainPath = watch('gain_path');
     const leginonName = watch('session_name');
     const magellonName = watch('magellon_session_name');
     const nameCheck = useSessionNameCheck(magellonName);
+    // Import stays off until every required field has a value.
+    const allFilled = !!leginonName.trim() && !!magellonName.trim() && !!watch('magellon_project_name').trim()
+        && !!toRelativePath(imagesDirectory) && !!toRelativePath(framesDirectory)
+        && (!!gainsFile || !!toRelativePath(gainPath));
 
     useEffect(() => {
         if (!magellonNameEdited) setValue('magellon_session_name', leginonName, { shouldValidate: !!leginonName });
     }, [leginonName, magellonNameEdited, setValue]);
+
+    // The folders and gain file are filled in from the Leginon name, where the
+    // lab keeps them. A new name replaces all three (empty where nothing was
+    // found) and drops an uploaded gain file, which belonged to the old one.
+    // Fields the lookup couldn't fill, for the note asking the user to.
+    const [notFound, setNotFound] = useState<{ session: string; fields: FolderField[] } | null>(null);
+    useEffect(() => {
+        const name = leginonName.trim();
+        setNotFound(null);
+        if (!name || /[\\/\s]/.test(name)) return;
+        let stale = false;
+        const timer = setTimeout(async () => {
+            let data: Partial<Record<FolderField, string | null>> = {};
+            try {
+                ({ data } = await apiClient.get('/image/leginon_folders', { params: { session_name: name } }));
+            } catch { /* nothing found: the user fills the fields in */ }
+            if (stale) return;
+            const missing: FolderField[] = [];
+            for (const field of FOLDER_FIELDS) {
+                const value = data?.[field] ?? '';
+                setValue(field, value, { shouldValidate: !!value });
+                if (!value) missing.push(field);
+            }
+            setGainsFile(null);
+            setNotFound(missing.length ? { session: name, fields: missing } : null);
+        }, 400);
+        return () => { stale = true; clearTimeout(timer); };
+    }, [leginonName, setValue]);
+
+    // An uploaded gain file stands in for the path.
+    useEffect(() => {
+        if (gainsFile) trigger('gain_path');
+    }, [gainsFile, trigger]);
 
     const onFormSubmit = async (data: ILeginonImportForm) => {
         progress.scheduling();
@@ -97,10 +207,19 @@ export const LeginonImportComponent = () => {
             formData.append('magellon_project_name', data.magellon_project_name);
             formData.append('magellon_session_name', data.magellon_session_name.trim());
             formData.append('session_name', data.session_name.trim());
-            formData.append('data_directory', toServerPath(data.data_directory));
-            formData.append('if_do_subtasks', String(data.if_do_subtasks));
+            // Sent as typed: the backend works out the folder below the GPFS root.
+            formData.append('images_directory', data.images_directory);
+            formData.append('frames_directory', data.frames_directory);
+            if (!gainsFile && data.gain_path.trim()) {
+                formData.append('gain_path', data.gain_path);
+            }
+            // formData.append('if_do_subtasks', String(data.if_do_subtasks));  // hidden for now (see the form)
             formData.append('copy_images', String(data.copy_images));
-            formData.append('retries', String(data.retries));
+            formData.append('copy_frames', String(data.copy_frames));
+            // formData.append('retries', String(data.retries));  // hidden for now (see the form)
+            if (String(data.total_dose).trim()) {
+                formData.append('total_dose', String(data.total_dose).trim());
+            }
 
             if (defectsFile) formData.append('defects_file', defectsFile);
             if (gainsFile) formData.append('gains_file', gainsFile);
@@ -146,30 +265,6 @@ export const LeginonImportComponent = () => {
                     </FormControl>
                 </Grid>
 
-                <Grid size={12}>
-                    <FormControl fullWidth>
-                        <TextField
-                            label={"Data Folder"}
-                            variant="filled"
-                            margin="dense"
-                            placeholder="magellon_demo/24dec03a/home"
-                            {...register('data_directory', {
-                                required: 'Data folder is required',
-                                validate: (value) => !!toRelativePath(value) || 'Enter the folder below the GPFS root',
-                            })}
-                            error={!!errors.data_directory}
-                            helperText={errors.data_directory?.message
-                                ?? `The folder that contains original/, frames/ and gains/. Full path: ${GPFS_HOST_ROOT}/${toRelativePath(dataDirectory)}`}
-                            slotProps={{
-                                input: {
-                                    startAdornment: (
-                                        <InputAdornment position="start">{GPFS_HOST_ROOT}/</InputAdornment>
-                                    ),
-                                }
-                            }} />
-                    </FormControl>
-                </Grid>
-
                 <Grid size={6}>
                     <FormControl fullWidth>
                         <TextField
@@ -182,7 +277,7 @@ export const LeginonImportComponent = () => {
                                 validate: SESSION_NAME_RULE,
                             })}
                             error={!!errors.session_name}
-                            helperText={errors.session_name?.message ?? 'The session name in Leginon'}
+                            helperText={errors.session_name?.message ?? 'The session name in Leginon; fills in the folders and gain file below'}
                             slotProps={{
                                 input: {
                                     startAdornment: (
@@ -210,10 +305,90 @@ export const LeginonImportComponent = () => {
                             error={!!errors.magellon_session_name || !!nameCheck.problem}
                             helperText={errors.magellon_session_name?.message ?? nameCheck.problem
                                 ?? 'Same as the Leginon name unless you change it; must not be used already'}
+                            // Filled in from the Leginon name by code, which the label can't see.
+                            slotProps={{ inputLabel: { shrink: !!magellonName || undefined } }}
                         />
                     </FormControl>
                 </Grid>
 
+                {notFound && (
+                    <Grid size={12}>
+                        <Alert severity="warning">
+                            {`Couldn't find the ${notFound.fields.map((f) => FOLDER_LABELS[f]).join(', ').replace(/, ([^,]*)$/, ' or $1')} `
+                                + `for ${notFound.session} in ${GPFS_HOST_ROOT}/leginondata or ${GPFS_HOST_ROOT}/framesdata. `
+                                + 'All three are needed: please fill them in below, or use Browse.'}
+                        </Alert>
+                    </Grid>
+                )}
+
+                <Grid size={12}>
+                    <PathField
+                        label="Images Folder"
+                        placeholder="leginondata/24dec03a"
+                        help="The session's images folder (subfolders such as rawdata are searched too), filled in from the session name"
+                        value={imagesDirectory}
+                        error={errors.images_directory?.message}
+                        mode="folder"
+                        onBrowse={(path) => setValue('images_directory', path, { shouldValidate: true, shouldDirty: true })}
+                        registration={register('images_directory', {
+                            required: 'Images folder is required',
+                            validate: (value) => !!toRelativePath(value) || 'Enter the folder below the GPFS root',
+                        })} />
+                </Grid>
+
+                <Grid size={12}>
+                    <PathField
+                        label="Frames Folder"
+                        placeholder="framesdata/24dec03a"
+                        help="The session's movies folder (subfolders are searched too), filled in from the session name"
+                        value={framesDirectory}
+                        error={errors.frames_directory?.message}
+                        mode="folder"
+                        onBrowse={(path) => setValue('frames_directory', path, { shouldValidate: true, shouldDirty: true })}
+                        registration={register('frames_directory', {
+                            required: 'Frames folder is required',
+                            validate: (value) => !!toRelativePath(value) || 'Enter the folder below the GPFS root',
+                        })} />
+                </Grid>
+
+                <Grid size={12}>
+                    <PathField
+                        label="Gain File"
+                        placeholder="framesdata/24dec03a/20241202_53597_gain_multi_ref.tif"
+                        help={gainsFile
+                            ? `Using the uploaded file ${gainsFile.name} instead`
+                            : 'The gain reference for the movies, filled in from the session name, or upload it below'}
+                        value={gainPath}
+                        disabled={!!gainsFile}
+                        error={errors.gain_path?.message}
+                        mode="file"
+                        onBrowse={(path) => setValue('gain_path', path, { shouldValidate: true, shouldDirty: true })}
+                        registration={register('gain_path', {
+                            validate: (value) => !!gainsFile || !!toRelativePath(value)
+                                || 'Give the gain file, or upload it below',
+                        })} />
+                </Grid>
+
+                <Grid size={12}>
+                    <TextField
+                        fullWidth
+                        label="Total dose (e⁻/Å²), optional"
+                        variant="filled"
+                        margin="dense"
+                        type="number"
+                        placeholder="e.g. 60"
+                        error={!!errors.total_dose}
+                        helperText={errors.total_dose?.message
+                            || 'The dose of each whole exposure. Magellon divides it by the number of frames for MotionCor. '
+                            + 'Leave empty to use the dose in Leginon; with no dose there, the movies are not dose-weighted.'}
+                        {...register('total_dose', {
+                            validate: (value) => !String(value).trim() || Number(value) > 0
+                                || 'Enter a dose above 0, or leave it empty',
+                        })} />
+                </Grid>
+
+                {/* Hidden for now: the backend ignores both. Retries isn't used anywhere, and every
+                    import runs its processing whatever "If Do Subtasks" says (the import route drops it).
                 <Grid size={6}>
                     <FormControl fullWidth>
                         <TextField
@@ -245,16 +420,19 @@ export const LeginonImportComponent = () => {
                         label={"If Do Subtasks"}
                     />
                 </Grid>
+                */}
 
-                <Grid size={6}>
+                <Grid size={12}>
                     <FormControlLabel
-                        control={
-                            <Checkbox
-                                {...register('copy_images')}
-                                color="primary"
-                            />
-                        }
-                        label={"Copy Images"}
+                        control={<Checkbox {...register('copy_images')} color="primary" />}
+                        label="Copy images into the session (only to export it, e.g. back to another site; uses space)"
+                    />
+                </Grid>
+
+                <Grid size={12}>
+                    <FormControlLabel
+                        control={<Checkbox {...register('copy_frames')} color="primary" />}
+                        label="Copy movies into the session (only to export it, e.g. back to another site; slow and uses space)"
                     />
                 </Grid>
 
@@ -322,7 +500,7 @@ export const LeginonImportComponent = () => {
                         mt: 1
                     }}
                     >
-                    {gainsFile ? gainsFile.name : 'Gains File (Optional)'}
+                    {gainsFile ? gainsFile.name : 'Upload Gain File (instead of a path)'}
                     <input
                         type="file"
                         hidden
@@ -366,7 +544,7 @@ export const LeginonImportComponent = () => {
                         variant="contained"
                         color="primary"
                         type="submit"
-                        disabled={isSubmitting || !!nameCheck.problem}
+                        disabled={isSubmitting || !!nameCheck.problem || !allFilled}
                         sx={{ mr: 2 }}
                     >
                         {isSubmitting

@@ -1,0 +1,30 @@
+name: web-checks
+
+# The React app: type check and production build, on every push to
+# testing/main and every pull request that touches it.
+on:
+  push:
+    branches: [main, testing]
+    paths:
+      - 'magellon-react-app/**'
+      - '.github/workflows/web-checks.yml'
+  pull_request:
+    paths:
+      - 'magellon-react-app/**'
+      - '.github/workflows/web-checks.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  web:
+    name: type check + build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # The same build stage as the real web image (magellon-react-app/Dockerfile),
+      # so this checks exactly what would be deployed.
+      - name: Build (production build stage)
+        run: docker build --target build -t web-build magellon-react-app
+      - name: Type check
+        run: docker run --rm --entrypoint sh web-build -c 'node_modules/.bin/tsc --noEmit -p tsconfig.json'

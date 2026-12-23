@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import {
     ImageList,
     Box,
@@ -24,7 +24,17 @@ interface ImagesStackProps {
     direction?: 'vertical' | 'horizontal';
     width?: number;
     height?: number;
+    onLoadMore?: () => void;
+    isLoadingMore?: boolean;
+    /** The column's selection when it can come from outside (an atlas tile). */
+    selected?: ImageInfoDto | null;
+    /** The images to show when the caller has filtered or sorted them. */
+    visibleImages?: ImageInfoDto[];
 }
+
+/** The list with the selected image first if its page isn't loaded yet. */
+export const withSelected = (images: ImageInfoDto[], selected?: ImageInfoDto | null): ImageInfoDto[] =>
+    selected && !images.some((image) => image.oid === selected.oid) ? [selected, ...images] : images;
 
 export const ImageColumn: React.FC<ImagesStackProps> = ({
                                                             caption: _caption,
@@ -33,22 +43,36 @@ export const ImageColumn: React.FC<ImagesStackProps> = ({
                                                             level,
                                                             direction = 'vertical',
                                                             width: _width,
-                                                            height
+                                                            height,
+                                                            onLoadMore,
+                                                            isLoadingMore: loadingMore = false,
+                                                            selected,
+                                                            visibleImages
                                                         }) => {
     const [selectedImage, setSelectedImage] = useState<ImageInfoDto | null>(null);
-    const [loadingMore, setLoadingMore] = useState(false);
+    const listRef = useRef<HTMLDivElement>(null);
 
     const { currentImage } = useImageViewerStore();
     const theme = useTheme();
 
-    const allImages = images?.pages?.flatMap(page => page.result) || [];
-    const hasNextPage = images?.pages?.[images.pages.length - 1]?.next_page != null;
+    const allImages = visibleImages ?? withSelected(images?.pages?.flatMap(page => page.result) || [], selected);
+    const hasNextPage = !!onLoadMore && images?.pages?.[images.pages.length - 1]?.next_page != null;
 
     useEffect(() => {
-        if (currentImage && currentImage.level === level) {
+        if (selected !== undefined) {
+            setSelectedImage(selected);
+        } else if (currentImage && currentImage.level === level) {
             setSelectedImage(currentImage);
         }
-    }, [currentImage, level]);
+    }, [selected, currentImage, level]);
+
+    // Bring the selection into view, however it was made.
+    useEffect(() => {
+        if (selected?.oid) {
+            listRef.current?.querySelector(`[data-image-oid="${selected.oid}"]`)
+                ?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        }
+    }, [selected?.oid]);
 
     const handleImageClick = useCallback((image: ImageInfoDto) => {
         if (image !== null && image.oid !== selectedImage?.oid) {
@@ -62,7 +86,7 @@ export const ImageColumn: React.FC<ImagesStackProps> = ({
 
     const containerWidth = isHorizontal ? '100%' : 180;
     const containerHeight = isHorizontal ? (height || 200) : '100%';
-    const maxHeight = isHorizontal ? (height || 200) : 700;
+    const maxHeight = isHorizontal ? (height || 200) : '100%';
 
     if (!hasImages) {
         return null;
@@ -70,6 +94,7 @@ export const ImageColumn: React.FC<ImagesStackProps> = ({
 
     return (
         <Paper
+            ref={listRef}
             elevation={0}
             sx={{
                 width: containerWidth,
@@ -124,6 +149,7 @@ export const ImageColumn: React.FC<ImagesStackProps> = ({
                         {allImages.map((img, index) => (
                             <Box
                                 key={`${level}-${img.oid || index}`}
+                                data-image-oid={img.oid}
                                 sx={{
                                     flexShrink: 0,
                                     display: 'flex',
@@ -157,12 +183,7 @@ export const ImageColumn: React.FC<ImagesStackProps> = ({
                                 <Button
                                     variant="text"
                                     size="small"
-                                    onClick={() => {
-                                        if (images && !loadingMore) {
-                                            setLoadingMore(true);
-                                            setTimeout(() => setLoadingMore(false), 1000);
-                                        }
-                                    }}
+                                    onClick={onLoadMore}
                                     disabled={loadingMore}
                                     startIcon={loadingMore ? <CircularProgress size={14} /> : <ChevronRight size={14} />}
                                     sx={{
@@ -188,15 +209,16 @@ export const ImageColumn: React.FC<ImagesStackProps> = ({
                         }}
                     >
                         {allImages.map((img, index) => (
-                            <ImageThumbnail
-                                key={`${level}-${img.oid || index}`}
-                                image={img}
-                                isSelected={selectedImage?.oid === img.oid}
-                                onImageClick={handleImageClick}
-                                level={level}
-                                fixedHeight={true}
-                                size="medium"
-                            />
+                            <div key={`${level}-${img.oid || index}`} data-image-oid={img.oid}>
+                                <ImageThumbnail
+                                    image={img}
+                                    isSelected={selectedImage?.oid === img.oid}
+                                    onImageClick={handleImageClick}
+                                    level={level}
+                                    fixedHeight={true}
+                                    size="medium"
+                                />
+                            </div>
                         ))}
                     </ImageList>
                 )}
@@ -219,12 +241,7 @@ export const ImageColumn: React.FC<ImagesStackProps> = ({
                         <Button
                             variant="text"
                             size="small"
-                            onClick={() => {
-                                if (images && !loadingMore) {
-                                    setLoadingMore(true);
-                                    setTimeout(() => setLoadingMore(false), 1000);
-                                }
-                            }}
+                            onClick={onLoadMore}
                             disabled={loadingMore}
                             startIcon={loadingMore ? <CircularProgress size={14} /> : <ChevronDown size={14} />}
                             sx={{ fontSize: '0.75rem' }}

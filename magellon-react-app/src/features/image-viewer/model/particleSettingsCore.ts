@@ -1,6 +1,5 @@
 import { settings as appSettings } from '../../../shared/config/settings.ts';
 import type { Point } from '../lib/useParticleOperations.ts';
-import { confidenceFromScore } from '../lib/useParticleOperations.ts';
 import type { BackendPick } from './particleSettingsTypes.ts';
 
 export const API_URL = appSettings.ConfigData.SERVER_API_URL;
@@ -68,24 +67,20 @@ export function schemaDefaults(schema: unknown): Record<string, unknown> {
     return defaults;
 }
 
-export function pointFromBackendPick(
-    p: BackendPick,
-    idPrefix: string,
-    idx: number,
-    threshold: number,
-    isTopaz: boolean,
-): Point {
-    const score = Number(p.score ?? 0);
+/** A pick as the backend sent it, ready to draw. The backend works out its
+ *  confidence and class (and leaves out Topaz's spacing radius); nothing is
+ *  computed here. */
+export function pointFromBackendPick(p: BackendPick, idPrefix: string, idx: number): Point {
     const radius = Number(p.radius);
     return {
         x: p.x,
         y: p.y,
         id: `${idPrefix}-${Date.now()}-${idx}`,
         type: 'auto',
-        confidence: confidenceFromScore(score, isTopaz),
-        score,
+        confidence: p.confidence ?? 0,
+        score: Number(p.score ?? 0),
         radius: Number.isFinite(radius) && radius > 0 ? radius : undefined,
-        class: score >= threshold ? '1' : '4',
+        class: p.class ?? '1',
         timestamp: Date.now(),
     };
 }

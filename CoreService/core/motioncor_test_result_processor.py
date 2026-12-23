@@ -3,19 +3,27 @@ Result processor for single-file test tasks (Run Processing Jobs page).
 
 Listens to the MotionCor and CTF test output queues and broadcasts each
 result to the WebSocket clients waiting on that task. Nothing is stored in
-the database: the outputs stay in the task's scratch folder under /jobs.
+the database: the outputs stay in the task's scratch folder under /jobs, except
+the run log, which is kept in the home folder.
 """
 import asyncio
 import json
 import logging
+import os
 import threading
 from datetime import datetime
+from typing import Optional
 
-from config import app_settings
+from config import MAGELLON_HOME_DIR, app_settings
+from core.run_log import read_run_log_command
 from magellon_sdk.bus.binders.rmq._client import RabbitmqClient
 from services.motioncor_test_service import broadcast_to_task_connections
+from services.task_output_processor import _move_file_to_directory
 
 logger = logging.getLogger(__name__)
+
+RUN_LOGS = {"motioncorRunLog": ("fao", "_motioncor.log"), "ctfRunLog": ("ctf", "_ctffind.log")}
+TEST_SESSION_DIR = "testing"
 
 # The web server's event loop; the WebSockets belong to it, so results are
 # sent from there (set by result_consumer_engine at startup).
@@ -30,14 +38,50 @@ def _broadcast(task_id, message) -> None:
         asyncio.run(coro)
 
 
+def _keep_run_logs(output_files: list) -> Optional[str]:
+    """Move each run log to <home>/testing/<fao or ctf>/<image>/, laid out as
+    an import's logs are, since the task's scratch folder is cleaned nightly.
+    Always under "testing", so a test never lands in a real session's results.
+    Returns the command recorded in the log, for the page to show."""
+    command = None
+    for output_file in output_files:
+        kind = RUN_LOGS.get(output_file.get("name")) if isinstance(output_file, dict) else None
+        path = output_file.get("path") if kind else None
+        if not path:
+            continue
+        sub_dir, suffix = kind
+        name = os.path.basename(path)
+        folder = os.path.join(MAGELLON_HOME_DIR, TEST_SESSION_DIR, sub_dir, name.removesuffix(suffix))
+        if _move_file_to_directory(path, folder):
+            output_file["path"] = os.path.join(folder, name)
+        command = read_run_log_command(output_file["path"])
+    return command
+
+
+def _ctf_values(result: dict) -> Optional[dict]:
+    """A CTF test's values as the CTF tab shows them (None for MotionCor)."""
+    from services.ctf_summary import ctf_summary
+    for item in result.get("meta_data") or []:
+        if isinstance(item, dict) and item.get("key") == "CTF":
+            try:
+                value = item.get("value")
+                return ctf_summary(json.loads(value) if isinstance(value, str) else value)
+            except (ValueError, TypeError):
+                return None
+    return None
+
+
 def process_result_message(ch, method, properties, body):
-    """Broadcast one test result to the task's WebSocket clients, then ack."""
+    """Keep the result's run log, broadcast the result to the task's WebSocket
+    clients, then ack."""
     try:
         result_dict = json.loads(body.decode("utf-8"))
         # TaskResultMessage carries task_id; fall back to id.
         task_id = str(result_dict.get("task_id") or result_dict.get("id"))
-        output_files = result_dict.get("output_files", [])
+        output_files = result_dict.get("output_files") or []
         logger.info("Test result for task %s: %d output file(s)", task_id, len(output_files))
+        result_dict["run_command"] = _keep_run_logs(output_files)
+        result_dict["ctf"] = _ctf_values(result_dict)
         _broadcast(task_id, {
             "type": "result",
             "task_id": task_id,

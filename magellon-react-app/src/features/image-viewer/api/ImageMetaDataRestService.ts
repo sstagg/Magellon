@@ -22,6 +22,25 @@ export async function fetchImageMetaData(imageId: string) {
     }
 }
 
+// The command behind an image's results, read from its run log
+export function useFetchRunCommand(
+    kind: 'fao' | 'ctf',
+    name: string | undefined,
+    sessionName: string,
+    enabled: boolean = false,
+) {
+    return useQuery({
+        queryKey: ['run_command', kind, sessionName, name],
+        queryFn: async (): Promise<string | null> => {
+            const response = await apiClient.get(`${BASE_URL}/${kind}_command`, { params: { name, sessionName } });
+            return response.data.command ?? null;
+        },
+        enabled: !!name && !!sessionName && enabled,
+        staleTime: 60 * 1000,
+        retry: 1,
+    });
+}
+
 // Hook to use the fetchImageMetaData function with react-query
 export function useFetchImageMetaData(imageId: string | undefined, enabled: boolean = false) {
     return useQuery({

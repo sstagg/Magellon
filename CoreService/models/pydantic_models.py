@@ -1,7 +1,7 @@
 from enum import Enum
 from fastapi import UploadFile, File
 from pydantic import BaseModel, Field, Json, field_validator, ConfigDict
-from typing import Any,Optional, List
+from typing import Any, Dict, Optional, List
 import uuid
 from uuid import UUID
 from datetime import datetime
@@ -11,10 +11,23 @@ class SlackMessage(BaseModel):
     channel: Optional[str] = None
 
 
+class AtlasTileDto(BaseModel):
+    """One image on an atlas: where it sits, as fractions (0..1) of the
+    atlas picture, and which image it is."""
+    x: float
+    y: float
+    width: float
+    height: float
+    name: str
+    id: Optional[str] = None
+    grid: Optional[int] = None    # the grid square number in the image's name ("..._00004gr_...")
+
+
 class AtlasDto(BaseModel):
     oid: uuid.UUID = Field(None, description='Atlas UUID')
-    name: str = Field(None, min_length=2, max_length=30, description='Atlas Name')
+    name: str = Field(None, min_length=2, max_length=100, description='Atlas Name')  # the atlas.name column is varchar(100)
     meta: str = Field(None, description='Atlas Meta')
+    tiles: List[AtlasTileDto] = Field(default_factory=list, description='The atlas images, ready to draw')
 
     # model_config = ConfigDict(from_attributes=True)
     class Config:
@@ -143,6 +156,9 @@ class ImportJobBase(BaseModel):
     session_name: Optional[str] = None
     if_do_subtasks: Optional[bool] = True
     copy_images: Optional[bool] = False
+    # Copy the movies into the session's folder, so an exported session
+    # carries them (e.g. back to another site). Off: plugins read them in place.
+    copy_frames: Optional[bool] = False
     retries: Optional[int] = None
     task_list: Optional[List] = None  # List to store the tasks List[LeginonFrameTransferTaskDto]
     replace_type: ReplaceType = ReplaceType.NONE
@@ -199,6 +215,15 @@ class LeginonFrameTransferJobBase(ImportJobBase):
     # The session's data folder: images, frames and gains are found inside it
     # by name, so no path rewriting (replace_*) or frames folder is needed.
     data_directory: Optional[str] = None
+    # Or the session's images and movies in separate folders (e.g.
+    # leginondata/<session>/rawdata and framesdata/<session>/frames), with the
+    # gain reference given as a file path (or uploaded).
+    images_directory: Optional[str] = None
+    frames_directory: Optional[str] = None
+    gain_path: Optional[str] = None
+    # Total dose of each exposure (e/A^2), typed by the user. Used instead of
+    # Leginon's dose; with neither, MotionCor does no dose weighting.
+    total_dose: Optional[float] = None
 
 class EpuImportJobBase(ImportJobBase):
     epu_dir_path: Optional[str] = None
@@ -281,6 +306,9 @@ class LeginonFrameTransferTaskDto(ImportTaskDto):
     job_dto: LeginonFrameTransferJobDto
     flip_gain: Optional[int] = None
     rot_gain: Optional[int] = None
+    # From Leginon, for MotionCor's dose per frame (total_dose / frame_count).
+    total_dose: Optional[float] = None  # e/A^2 over the whole exposure
+    frame_count: Optional[int] = None
 
 
 
@@ -311,6 +339,7 @@ class ImageDto(BaseModel):
     parent_id: Optional[uuid.UUID] = None
     session_id: Optional[uuid.UUID] = None
     children_count: Optional[int] = None
+    resolution: Optional[float] = None
 
 
 class ImageMetaDataDto(BaseModel):
@@ -333,6 +362,12 @@ class ParticlePickingDto(BaseModel):
     data_json: Optional[Json] = None
     status: Optional[int] = None
     type: Optional[int] = None
+    # [rows, cols] of the image the picks are measured on
+    image_shape: Optional[List[int]] = Field(default=None, min_length=2, max_length=2)
+    # Worked out by the backend (services/picks_summary.py) for the page to show.
+    automatic: Optional[bool] = None
+    total: Optional[int] = None
+    classes: Optional[Dict[str, int]] = None
 
 
 

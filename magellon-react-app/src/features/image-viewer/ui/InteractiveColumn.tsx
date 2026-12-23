@@ -34,11 +34,11 @@ import {
     AlertTriangle,
 } from "lucide-react";
 import type ImageInfoDto from "../../../entities/image/types.ts";
-import { ImageColumn } from "./ImageColumn.tsx";
+import { ImageColumn, withSelected } from "./ImageColumn.tsx";
 import { ImageThumbnail } from "./ImageThumbnail.tsx";
 import { useImageViewerStore } from '../model/imageViewerStore.ts';
-import { useImageListQuery } from "../api/usePagedImagesHook.ts";
-import { useColumnFilter, type ColumnFilter } from '../lib/useColumnFilter.ts';
+import { useDebouncedValue, useImageListQuery } from "../api/usePagedImagesHook.ts";
+import { countActiveFilters, EMPTY_FILTER } from '../lib/imageFilter.ts';
 import { DEFAULT_PAGE_SIZE, TILE_WIDTH, COLUMN_HEIGHT_THRESHOLD } from '../constants';
 
 type DisplayMode = 'stack' | 'grid' | 'list';
@@ -56,6 +56,11 @@ interface SlickImageColumnProps {
     collapsible?: boolean;
     initialCollapsed?: boolean;
     sx?: object;
+}
+
+/** The column's own name search. */
+interface ColumnFilter {
+    search?: string;
 }
 
 export const InteractiveColumn: React.FC<SlickImageColumnProps> = ({
@@ -87,7 +92,15 @@ export const InteractiveColumn: React.FC<SlickImageColumnProps> = ({
     const [showSearch, setShowSearch] = useState(false);
     const [menuAnchor, setMenuAnchor] = useState<null | HTMLElement>(null);
 
-    const { currentImage } = useImageViewerStore();
+    const { imageColumns, imageFilter, setImageFilter } = useImageViewerStore();
+
+    // Search, order and the session's filter are all applied by the server.
+    const [filter, setFilter] = useState<ColumnFilter>({});
+    const [order, setOrder] = useState<'asc' | 'desc'>('asc');
+    const search = useDebouncedValue(filter.search?.trim() ?? '');
+    const filtering = countActiveFilters(imageFilter) > 0;
+    // What is selected in this column, also from outside it (an atlas tile).
+    const columnSelection = imageColumns[level]?.selectedImage ?? null;
 
     const shouldLoad = useMemo(() => {
         if (level === 0) return sessionName !== '';
@@ -99,10 +112,10 @@ export const InteractiveColumn: React.FC<SlickImageColumnProps> = ({
 
         if (newParentId !== parentId) {
             setParentId(newParentId);
-            resetFilter();
+            setFilter({});
             setSelectedImageId(null);
         }
-    }, [parentImage, level, parentId]); // eslint-disable-line react-hooks/exhaustive-deps
+    }, [parentImage, level, parentId]);
 
     const {
         data,
@@ -118,21 +131,27 @@ export const InteractiveColumn: React.FC<SlickImageColumnProps> = ({
         parentId,
         pageSize: DEFAULT_PAGE_SIZE,
         level,
-        enabled: shouldLoad
+        enabled: shouldLoad,
+        // With a filter, the column keeps the images above a match so it can be reached.
+        query: { filter: imageFilter, includeAncestors: true, search, order },
     });
 
     const allImages = useMemo(
-        () => data?.pages?.flatMap(page => page.result) || [],
-        [data]
+        () => {
+            const loaded = data?.pages?.flatMap(page => page.result ?? []) || [];
+            return filtering || search ? loaded : withSelected(loaded, columnSelection);
+        },
+        [data, columnSelection, filtering, search]
     );
 
-    const { filter, setFilter, resetFilter, sortConfig, setSortConfig, filteredImages } = useColumnFilter(allImages);
+    const filteredImages = allImages;
+    const total = data?.pages?.[0]?.total_count ?? allImages.length;
 
     useEffect(() => {
-        if (currentImage && currentImage.level === level) {
-            setSelectedImageId(currentImage.oid || null);
-        }
-    }, [currentImage, level]);
+        setSelectedImageId(columnSelection?.oid || null);
+    }, [columnSelection]);
+
+    const activeFilterCount = filter.search ? 1 : 0;
 
     const handleImageClick = useCallback((image: ImageInfoDto) => {
         setSelectedImageId(image.oid || null);
@@ -149,7 +168,8 @@ export const InteractiveColumn: React.FC<SlickImageColumnProps> = ({
 
     const handleClearFilters = useCallback(() => {
         setFilter({});
-    }, [setFilter]);
+        setImageFilter(EMPTY_FILTER);
+    }, [setFilter, setImageFilter]);
 
     const handleMenuClose = useCallback(() => {
         setMenuAnchor(null);
@@ -159,11 +179,7 @@ export const InteractiveColumn: React.FC<SlickImageColumnProps> = ({
         if (scrollRef.current) {
             scrollRef.current.scrollTop = 0;
         }
-    }, [filter, sortConfig]);
-
-    const activeFilterCount = Object.values(filter).filter(val =>
-        val !== undefined && val !== '' && val !== null
-    ).length;
+    }, [search, order, imageFilter]);
 
     const getContentHeight = useCallback(() => {
         if (!isHorizontalMode) return '100%';
@@ -173,11 +189,7 @@ export const InteractiveColumn: React.FC<SlickImageColumnProps> = ({
     }, [isHorizontalMode, height]);
 
     const handleSortToggle = () => {
-        if (sortConfig.direction === 'asc') {
-            setSortConfig({ ...sortConfig, direction: 'desc' });
-        } else {
-            setSortConfig({ ...sortConfig, direction: 'asc' });
-        }
+        setOrder(order === 'asc' ? 'desc' : 'asc');
     };
 
     const renderSlickHeader = () => (
@@ -257,9 +269,9 @@ export const InteractiveColumn: React.FC<SlickImageColumnProps> = ({
                     >
                         {caption}
                     </Typography>
-                    {filteredImages.length > 0 && (
+                    {total > 0 && (
                         <Chip
-                            label={filteredImages.length}
+                            label={total}
                             size="small"
                             variant="outlined"
                             sx={{
@@ -280,9 +292,9 @@ export const InteractiveColumn: React.FC<SlickImageColumnProps> = ({
                             color: theme.palette.text.secondary,
                             '&:hover': { color: theme.palette.text.primary },
                         }}
-                        title={sortConfig.direction === 'asc' ? 'Sort Z-A' : 'Sort A-Z'}
+                        title={order === 'asc' ? 'Sort Z-A' : 'Sort A-Z'}
                     >
-                        {sortConfig.direction === 'desc'
+                        {order === 'desc'
                             ? <ArrowUpAZ size={14} />
                             : <ArrowDownAZ size={14} />
                         }
@@ -306,6 +318,17 @@ export const InteractiveColumn: React.FC<SlickImageColumnProps> = ({
     const renderImages = () => {
         if (isCollapsed) return null;
 
+        if (allImages.length === 0 && (filtering || search)) {
+            return (
+                <Box sx={{ p: 2, textAlign: 'center' }} data-testid="column-no-match">
+                    <Typography variant="caption" sx={{ color: 'text.secondary', display: 'block', mb: 1 }}>
+                        No images here match{search ? ` "${search}"` : ''}{filtering ? ' the filter' : ''}
+                    </Typography>
+                    <Button size="small" onClick={handleClearFilters}>Clear Filters</Button>
+                </Box>
+            );
+        }
+
         if (displayMode === 'stack') {
             const contentHeight = getContentHeight();
 
@@ -318,6 +341,10 @@ export const InteractiveColumn: React.FC<SlickImageColumnProps> = ({
                     width={isHorizontalMode ? undefined : width}
                     height={isHorizontalMode ? (contentHeight as number) : undefined}
                     onImageClick={handleImageClick}
+                    selected={columnSelection}
+                    visibleImages={filteredImages}
+                    onLoadMore={() => fetchNextPage()}
+                    isLoadingMore={isFetchingNextPage}
                 />
             );
         }

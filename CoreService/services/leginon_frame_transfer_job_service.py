@@ -5,7 +5,7 @@ from datetime import datetime
 import os
 import json
 import uuid
-from typing import Dict
+from typing import Dict, Optional
 import concurrent.futures
 import logging
 
@@ -14,6 +14,8 @@ from config import FFT_SUB_URL, IMAGE_SUB_URL, MAGELLON_GPFS_DIR, MAGELLON_HOME_
     FFT_SUFFIX, FRAMES_SUFFIX, app_settings, ATLAS_SUB_URL, CTF_SUB_URL, FAO_SUB_URL, GAINS_SUB_URL, DEFECTS_SUB_URL
 
 from core.helper import dispatch_ctf_task, dispatch_motioncor_task
+from core.file_utils import find_matching_file
+from services import import_task_problems
 from models.pydantic_models import LeginonFrameTransferJobDto, LeginonFrameTransferTaskDto, ImportTaskDto
 from models.sqlalchemy_models import Image, Project, Msession, ImageJob, ImageJobTask, Atlas
 from services.atlas import create_atlas_images
@@ -72,6 +74,66 @@ def find_session_layout(data_dir: str, image_names, frame_names):
     return images_dir, frames_dir
 
 
+# How far below the chosen images and frames folders files are looked for:
+# the folder itself, its subfolders and theirs (e.g. framesdata/<session>/rawdata).
+FILE_SEARCH_DEPTH = 2
+_MOVIE_EXTENSIONS = (".eer", ".tiff", ".tif", ".mrc")
+
+
+def index_files(root: str, depth: int = FILE_SEARCH_DEPTH) -> dict:
+    """The folder holding each file under ``root`` (up to ``depth`` levels of
+    subfolders), by file name; a file higher up wins over a same-named one below."""
+    folders = {}
+    level = [root]
+    for _ in range(depth + 1):
+        below = []
+        for folder in level:
+            try:
+                with os.scandir(folder) as entries:
+                    for entry in entries:
+                        if entry.is_file():
+                            folders.setdefault(entry.name, folder)
+                        elif entry.is_dir():
+                            below.append(entry.path)
+            except OSError:
+                continue
+        level = below
+    return folders
+
+
+def index_movies(root: str) -> dict:
+    """The folder holding each movie under ``root``, by Leginon frame name:
+    the file name without its movie extension (``x.mrc.tif`` is frame ``x.mrc``)."""
+    movies = {}
+    for name, folder in index_files(root).items():
+        stem, ext = os.path.splitext(name)
+        if ext.lower() in _MOVIE_EXTENSIONS and "gain" not in name.lower():
+            movies.setdefault(stem, folder)
+            movies.setdefault(stem.split(".")[0], folder)
+    return movies
+
+
+def find_movie(movies: dict, frame_name, image_name) -> tuple:
+    """An image's movie in ``movies`` (see index_movies): its name and folder.
+    Movies are normally named after Leginon's frame name; some sessions' files
+    were renamed after their image instead. The folder is None if not found."""
+    if not frame_name:
+        return None, None
+    folder = movies.get(frame_name) or movies.get(frame_name.split(".")[0])
+    if folder:
+        return frame_name, folder
+    folder = movies.get(image_name)
+    return (image_name, folder) if folder else (frame_name, None)
+
+
+def recorded_parents(leginon_images) -> dict:
+    """Each image's parent as Leginon recorded it (the image its target was
+    picked on), by file name. Images with no parent in the list are left out."""
+    names = {image["image_id"]: image["filename"] for image in leginon_images}
+    return {image["filename"]: names[image["parent_image_id"]] for image in leginon_images
+            if names.get(image.get("parent_image_id"))}
+
+
 def update_levels(image_list: list[Image], parent_id=None, level=0):
     queue = deque([(image, level) for image in image_list if image.parent_id == parent_id])
 
@@ -116,6 +178,18 @@ def remove_v_b_substrings(input_string):
     return re.sub(pattern, '', input_string)
 
 
+def frame_dose(total_dose, frame_count):
+    """MotionCor's -FmDose: the exposure's total dose (e/A^2) over its number
+    of frames, or None when either is missing or not positive."""
+    try:
+        total_dose, frame_count = float(total_dose), int(frame_count)
+    except (TypeError, ValueError):
+        return None
+    if total_dose <= 0 or frame_count <= 0:
+        return None
+    return round(total_dose / frame_count, 4)
+
+
 class LeginonFrameTransferJobService:
 
     def __init__(self):
@@ -126,6 +200,18 @@ class LeginonFrameTransferJobService:
         self.gains_path: str = None
         self.defects_path: str = None
         self.images_dir: str = None  # set when importing from a data folder
+        # With separate images/frames folders: where each file actually is.
+        self.image_folders: dict = {}
+        self.frame_folders: dict = {}
+        # Per-step progress counters (set up in run_tasks).
+        self._step_counts = {"png": 0, "fft": 0, "ctf": 0, "motioncor": 0}
+        self._step_totals: dict = {}
+        self._step_start_time = datetime.now()
+        self._step_sent_at = 0.0
+        # Kinds of problem already shown in the Logs panel for this import.
+        self._logged_problems: set = set()
+        # A missing dose or frame count is logged once per import.
+        self._warned_dose = False
 
     def setup(self, input_json: str):
         input_data = json.loads(input_json)
@@ -163,7 +249,17 @@ class LeginonFrameTransferJobService:
                 return {'status': 'success', 'message': 'No images found in Leginon.'}
 
             self.images_dir = None
-            if self.params.data_directory:
+            if self.params.images_directory:
+                self.images_dir = self.params.images_directory
+                # Files may sit in subfolders (rawdata/, frames/, ...): find each one.
+                self.image_folders = index_files(self.images_dir)
+                self.frame_folders = (index_movies(self.params.frames_directory)
+                                      if self.params.frames_directory else {})
+                self.params.camera_directory = self.params.frames_directory
+                logger.info("Leginon folders: images in %s (%d files), frames in %s (%d movies)",
+                            self.images_dir, len(self.image_folders),
+                            self.params.frames_directory, len(self.frame_folders))
+            elif self.params.data_directory:
                 # Find images and frames inside the chosen data folder by name.
                 self.images_dir, frames_dir = find_session_layout(
                     self.params.data_directory,
@@ -171,14 +267,14 @@ class LeginonFrameTransferJobService:
                     [image.get("frame_names") for image in leginon_image_list])
                 self.params.camera_directory = frames_dir
                 logger.info("Leginon layout: images in %s, frames in %s", self.images_dir, frames_dir)
-            if self.params.camera_directory or not self.params.data_directory:
+            if self.params.camera_directory or not (self.params.data_directory or self.images_dir):
                 self._setup_gains_defects(magellon_session_name)
 
             job = self._create_image_job(db_session, session_result, magellon_session)
             db_image_list, db_job_item_list, image_dict = self._build_image_records(
                 leginon_image_list, session_result, presets_pattern, job, magellon_session
             )
-            self._link_parent_images(db_image_list, image_dict)
+            self._link_parent_images(db_image_list, image_dict, recorded_parents(leginon_image_list))
             self._check_image_files(db_image_list)
 
             db_session.bulk_save_objects(db_image_list)
@@ -225,7 +321,9 @@ class LeginonFrameTransferJobService:
 
     def _setup_gains_defects(self, session_name: str):
         camera_directory = (self.params.camera_directory or '').replace('\\', '/')
-        if self.params.data_directory:
+        if self.params.images_directory:
+            frames_dir = self.params.frames_directory  # a defects file may sit with the movies
+        elif self.params.data_directory:
             frames_dir = self.params.data_directory  # gains/ sits beside frames/
         elif camera_directory:
             camera_directory = os.path.normpath(camera_directory)
@@ -267,6 +365,9 @@ class LeginonFrameTransferJobService:
                 self.params.defects_file, DEFECTS_SUB_URL
             )
 
+        if self.gains_path is None and getattr(self.params, 'gain_path', None):
+            self.gains_path = self.params.gain_path
+
         # Fall back to existing files on GPFS
         if self.gains_path is None:
             self.gains_path = _find_sidecar_file(
@@ -282,6 +383,11 @@ class LeginonFrameTransferJobService:
             self.defects_path = _find_sidecar_file(
                 frames_dir, defects_dir_names, ('defect',)
             )
+
+        # MotionCor reads MRC gains: convert once into the session's gains
+        # folder, instead of every movie's task converting it again.
+        from services.gain_reference import gain_as_mrc
+        self.gains_path = gain_as_mrc(self.gains_path, session_name)
 
     def _fetch_leginon_session_data(self):
         session_name = self.params.session_name
@@ -309,6 +415,7 @@ class LeginonFrameTransferJobService:
                 SQRT(ai.pixels) AS dimx,
                 t.`delta row` AS delta_row,
                 t.`delta column` AS delta_column,
+                t.`REF|AcquisitionImageData|image` AS parent_image_id,
                 sem.magnification AS mag,
                 sem.defocus,
                 sem.`SUBD|stage position|a` AS stage_alpha_tilt,
@@ -317,6 +424,7 @@ class LeginonFrameTransferJobService:
                 cem.`exposure time` AS camera_exposure_time,
                 cem.`save frames` AS save_frames,
                 cem.`frames name` AS frame_names,
+                cem.nframes AS nframes,
                 cem.`SUBD|binning|x` AS bining_x,
                 cem.`SUBD|binning|y` AS bining_y,
                 pd.dose AS preset_dose,
@@ -431,11 +539,13 @@ class LeginonFrameTransferJobService:
             db_image_list.append(db_image)
             image_dict[filename] = db_image.oid
 
-            frame_name = image.get("frame_names") if self.params.camera_directory else None
-            source_frame_path = (os.path.join(self.params.camera_directory, frame_name)
-                                 if frame_name else None)
+            frame_name, frame_folder = find_movie(
+                self.frame_folders, image.get("frame_names") if self.params.camera_directory else None, filename)
+            frame_folder = frame_folder or self.params.camera_directory
+            source_frame_path = os.path.join(frame_folder, frame_name) if frame_name else None
             if self.images_dir:
-                source_image_path = os.path.join(self.images_dir, image["image_name"])
+                source_image_path = os.path.join(
+                    self.image_folders.get(image["image_name"], self.images_dir), image["image_name"])
             else:
                 source_image_path = os.path.join(
                     gpfs_root, session_result["name"], 'home', ORIGINAL_IMAGES_SUB_URL, image["image_name"]
@@ -485,6 +595,9 @@ class LeginonFrameTransferJobService:
                 job_dto=self.params,
                 status=1,
                 pixel_size=self._safe_value(image["pixelsize"], 'pixel_size', 0.739),
+                # Leginon's pixel size is unbinned; CTF multiplies it by this.
+                # MotionCor reads the movie, so it keeps the unbinned size.
+                binning_x=image["bining_x"] or 1,
                 acceleration_voltage=self._safe_value(image["acceleration_voltage"], 'acceleration_voltage', 300),
                 spherical_aberration=self._safe_value(
                     (image["spherical_aberration"] * 1000) if image["spherical_aberration"] is not None and image["spherical_aberration"] > 0 else None,
@@ -492,89 +605,175 @@ class LeginonFrameTransferJobService:
                 ),
                 flip_gain=self._get_default('flip_gain', 0),
                 rot_gain=self._get_default('rot_gain', 0),
+                total_dose=image.get("calculated_dose"),
+                frame_count=image.get("nframes"),
             )
             logger.info(f"Created task_dto for {filename}: spherical_aberration={task_dto.spherical_aberration}")
             self.params.task_list.append(task_dto)
 
         return db_image_list, db_job_item_list, image_dict
 
-    def _link_parent_images(self, db_image_list, image_dict):
+    def _link_parent_images(self, db_image_list, image_dict, recorded=None):
+        """Link images to the parent Leginon recorded; without one, to the
+        parent their name implies (which tilt series names don't: "..._00002hl_v02_00002tom2_001"
+        belongs to "..._00002hl_v02")."""
         for db_image in db_image_list:
-            parent_name = db_image.derive_parent_name()
+            parent_name = (recorded or {}).get(db_image.name) or db_image.derive_parent_name()
             if parent_name in image_dict:
                 db_image.parent_id = image_dict[parent_name]
 
     def run_tasks(self, db_session: Session,magellon_session :Msession):
         try:
             create_directories(self.params.target_directory)
-            # Iterate over each task in the task list and run it synchronously
-            for task in self.params.task_list:
-                self.run_task(task,magellon_session)
-            self.create_atlas_pics(self.params.session_name, db_session,magellon_session)
+            # Per-step counters for the progress window, as the Magellon
+            # importer reports them: totals are what each step will be sent.
+            tasks = self.params.task_list
+            self._step_counts = {"png": 0, "fft": 0, "ctf": 0, "motioncor": 0}
+            self._step_totals = {
+                "png": len(tasks),
+                "fft": len(tasks),
+                "ctf": sum(1 for t in tasks if t.pixel_size and t.pixel_size * (t.binning_x or 1) * 10 ** 10 <= 5),
+                "motioncor": sum(1 for t in tasks if t.frame_name),
+            }
+            self._step_start_time = datetime.now()
+            self._emit_step_progress(force=True)
+            # The atlas is made of the grid images' pictures: make those first,
+            # then the atlas, so it shows while the rest is imported.
+            def make_atlas():
+                try:
+                    atlas = self.create_atlas_pics(self.params.session_name, db_session, magellon_session)
+                    if isinstance(atlas, dict) and atlas.get("error"):
+                        logger.error("No atlas for %s: %s", self.params.session_name, atlas["error"])
+                except Exception:   # a missing atlas mustn't stop the import
+                    logger.exception("No atlas for %s", self.params.session_name)
+
+            grid = self._grid_image_names()
+            for task in tasks:
+                if task.file_name in grid:
+                    self.run_task(task, magellon_session)
+            if grid:
+                make_atlas()
+            for task in tasks:
+                if task.file_name not in grid:
+                    self.run_task(task, magellon_session)
+            if not grid:   # the grid images couldn't be listed: try at the end
+                make_atlas()
+            self._emit_step_progress(force=True)
         except Exception as e:
-            print("An unexpected error occurred:", str(e))
+            logger.exception("Import of %s stopped early: %s", self.params.session_name, e)
         finally:
             self.close_connections()
 
 
 
-    def run_task(self, task_dto: LeginonFrameTransferTaskDto,magellon_session :Msession) -> Dict[str, str]:
+    def run_task(self, task_dto: LeginonFrameTransferTaskDto, magellon_session: Msession = None) -> Dict[str, str]:
+        """Process one image: its pictures, then its plugin steps."""
+        self._send_to_plugins(task_dto, self._make_pictures(task_dto))
+        return {'status': 'success', 'message': 'Task completed successfully.'}
+
+    def _make_pictures(self, task_dto: LeginonFrameTransferTaskDto) -> list:
+        """Picture, thumbnail and FFT of one image.
+        The movie is copied into the session only when the import asked
+        for it (to export the session); plugins read it where it is.
+        Returns the problems met."""
+        problems = []
         try:
-            # 1
-            self.transfer_frame(task_dto)
-            # 2
+            if task_dto.job_dto.copy_frames:
+                try:
+                    self.copy_frame(task_dto)
+                except Exception as e:
+                    problems.append(("Copy movie", str(e)))
             if task_dto.job_dto.copy_images:
                 target_image_path = task_dto.job_dto.target_directory + "/" + ORIGINAL_IMAGES_SUB_URL + task_dto.image_name
                 copy_file(task_dto.image_path, target_image_path)
                 task_dto.image_path = target_image_path
+            for step, make in (("png", self.convert_image_to_png_task), ("fft", self.compute_fft_png_task)):
+                result = make(task_dto.image_path, task_dto.job_dto.target_directory) or {}
+                if "error" in result:
+                    problems.append(("Pictures", result["error"]))
+                self._step_counts[step] += 1
+        except Exception as e:  # one bad image mustn't stop the import
+            problems.append(("Pictures", str(e)))
+        return problems
 
-            # Generate FFT using the REST API
-            self.convert_image_to_png_task(task_dto.image_path, task_dto.job_dto.target_directory)
-            self.compute_fft_png_task(task_dto.image_path, task_dto.job_dto.target_directory)
-            ctf = self.compute_ctf_task(task_dto.image_path, task_dto)
+    def _send_to_plugins(self, task_dto: LeginonFrameTransferTaskDto, problems: list) -> None:
+        """Send one image's CTF and MotionCor to their plugins. Steps that
+        can't be sent fail now: nothing would ever report them, and the
+        import would never finish."""
+        from services.job_manager import job_manager
+        problems = list(problems)
+        ctf_sent = motioncor_sent = False
+        # The task waits for each step it sends; listed before sending, as a
+        # fast result could otherwise arrive first. Unsent ones are dropped below.
+        steps = ["ctf"] + (["motioncor"] if task_dto.frame_name else [])
+        try:
+            job_manager.expect_task_steps(str(task_dto.task_id), steps)
+        except Exception:
+            logger.debug("could not record the task's steps", exc_info=True)
+        try:
+            ctf = self.compute_ctf_task(task_dto.image_path, task_dto) or {}
+            ctf_sent = "on the way" in ctf.get("message", "")
+            if ctf_sent:
+                self._step_counts["ctf"] += 1
+            elif "error" in ctf:
+                problems.append(("CTF", ctf["error"]))
 
             if task_dto.frame_name:
-                self.compute_motioncor_task(task_dto.image_path, task_dto)
-            elif "on the way" not in (ctf or {}).get("message", ""):
-                # Nothing was sent to a plugin for this image (an atlas/grid
-                # overview: no movie, and CTF skipped for its pixel size), so
-                # nothing will ever report it; it's done once its pictures are.
-                self._finish_local_task(task_dto)
-
-            return {'status': 'success', 'message': 'Task completed successfully.'}
-
+                motioncor = self.compute_motioncor_task(task_dto.image_path, task_dto) or {}
+                motioncor_sent = "on the way" in motioncor.get("message", "")
+                if motioncor_sent:
+                    self._step_counts["motioncor"] += 1
+                else:
+                    problems.append(("MotionCor", motioncor.get("error") or "MotionCor was not started"))
         except Exception as e:
-            raise TaskFailedException(f"Task failed with error: {str(e)}")
-            # return {'status': 'failure', 'message': f'Task failed with error: {str(e)}'}
+            problems.append(("Import", str(e)))
 
-    def _finish_local_task(self, task_dto) -> None:
-        from database import session_local
-        from services.job_manager import job_manager
-        db = session_local()
+        unsent = [step for step, sent in (("ctf", ctf_sent), ("motioncor", motioncor_sent))
+                  if step in steps and not sent]
         try:
-            db.query(ImageJobTask).filter(ImageJobTask.oid == task_dto.task_id).update(
-                {ImageJobTask.status_id: 2}, synchronize_session=False)
-            db.commit()
-        finally:
-            db.close()
-        try:
-            job_manager.record_task_finished(str(task_dto.job_id), str(task_dto.task_id))
+            job_manager.skip_task_steps(str(task_dto.job_id), str(task_dto.task_id), unsent)
         except LookupError:
             pass
+        # With nothing sent to a plugin (e.g. an atlas overview, or every
+        # step failed to start) nothing will ever report this image: it's
+        # done once its pictures are.
+        import_task_problems.report(
+            task_dto, problems, sent=ctf_sent or motioncor_sent, logged=self._logged_problems,
+            session=self.params.magellon_session_name or self.params.session_name)
+        self._emit_step_progress()
 
-    def transfer_frame(self, task_dto):
+    def copy_frame(self, task_dto) -> None:
+        """Copy the image's movie into the session's frames folder."""
+        if not task_dto.frame_name:
+            return
+        frame_dir = os.path.dirname(task_dto.frame_path) if task_dto.frame_path else self.params.camera_directory
+        # The movie itself: a file beside it can share its name (x.tif, x.txt).
+        frame_path = find_matching_file(frame_dir, task_dto.frame_name) if frame_dir else None
+        if frame_path:
+            _, file_extension = os.path.splitext(frame_path)
+            copy_file(frame_path, os.path.join(task_dto.job_dto.target_directory, FRAMES_SUB_URL,
+                                               task_dto.file_name + FRAMES_SUFFIX + file_extension))
+
+    def _emit_step_progress(self, force: bool = False) -> None:
+        """Send the per-step counters to the progress window (best effort,
+        at most once a second unless forced)."""
+        now = time.monotonic()
+        if not force and now - self._step_sent_at < 1.0:
+            return
+        self._step_sent_at = now
         try:
-            # copy frame if exists
-            if task_dto.frame_name:
-                frame_path = check_file_exists(self.params.camera_directory, task_dto.frame_name)
-
-                if frame_path:
-                    _, file_extension = os.path.splitext(frame_path)
-                    target_path = os.path.join(task_dto.job_dto.target_directory, FRAMES_SUB_URL,
-                                               task_dto.file_name + FRAMES_SUFFIX + file_extension)
-                    copy_file(frame_path, target_path)
-        except Exception as e:
-            print(f"An error occurred during frame transfer: {e}")
+            # Relay-aware: works in the web backend and in import workers.
+            from services.import_progress import publish as schedule_import_progress
+            job_id = str(self.params.job_id)
+            schedule_import_progress(job_id, {
+                "job_id": job_id,
+                "event": "step_progress",
+                "step_counts": dict(self._step_counts),
+                "step_totals": dict(self._step_totals),
+                "elapsed_ms": int((datetime.now() - self._step_start_time).total_seconds() * 1000),
+            })
+        except Exception:
+            pass
 
     def open_leginon_connection(self):
         if self.leginon_db_connection is None:
@@ -620,7 +819,7 @@ class LeginonFrameTransferJobService:
     def compute_ctf_task(self, abs_file_path: str, task_dto: LeginonFrameTransferTaskDto):
         try:
             # Validate CTF prerequisites
-            pixel_size = task_dto.pixel_size
+            pixel_size = task_dto.pixel_size * (task_dto.binning_x or 1) if task_dto.pixel_size else None
             spherical_aberration = task_dto.spherical_aberration
             acceleration_voltage = task_dto.acceleration_voltage
             
@@ -641,22 +840,40 @@ class LeginonFrameTransferJobService:
                 logger.warning(f"Skipping CTF: acceleration voltage {acceleration_voltage} is out of range (should be 100-400 kV)")
                 return {"message": f"Skipping CTF computation (invalid acceleration voltage {acceleration_voltage})"}
             
-            dispatch_ctf_task(task_dto.task_id, abs_file_path, task_dto)
+            if not dispatch_ctf_task(task_dto.task_id, abs_file_path, task_dto):
+                return {"error": "Could not send the image to the CTF plugin"}
             return {"message": "Converting to ctf on the way! " + abs_file_path}
 
         except Exception as e:
             logger.error(f"Error in compute_ctf_task: {str(e)}", exc_info=True)
             return {"error": str(e)}
 
+    def _frame_dose(self, task_dto) -> Optional[float]:
+        """The movie's dose per frame: the total dose the user typed, else
+        Leginon's, over the movie's frames. None means no dose weighting:
+        MotionCor then writes only the plain aligned sum."""
+        typed = getattr(self.params, "total_dose", None)
+        total = typed if typed else getattr(task_dto, "total_dose", None)
+        dose = frame_dose(total, getattr(task_dto, "frame_count", None))
+        if dose is None and not self._warned_dose:
+            self._warned_dose = True
+            logger.warning("No dose for %s in Leginon (dose=%s, frames=%s) and none typed: "
+                           "MotionCor runs without dose weighting",
+                           task_dto.file_name, total, getattr(task_dto, "frame_count", None))
+        return dose
+
     def compute_motioncor_task(self, abs_file_path: str, task_dto: ImportTaskDto):
         try:
             if task_dto.frame_name:
+                dose = self._frame_dose(task_dto)
                 settings = {
-                    'FmDose': 1.0,
-                    'PatchesX': 7,
-                    'PatchesY': 7,
+                    'FmDose': dose,
+                    'PatchesX': 5,
+                    'PatchesY': 5,
                     'Group': 4
                 }
+                if task_dto.acceleration_voltage:
+                    settings['kV'] = int(round(task_dto.acceleration_voltage))
 
                 # Use gains/defects paths prepared in `create_job` (saved to GPFS)
                 gain_path = getattr(self, 'gains_path', None)
@@ -665,7 +882,14 @@ class LeginonFrameTransferJobService:
                 if not gain_path:
                     raise FileNotFoundError(f"Gains file not configured for session '{task_dto.job_dto.session_name}'. Ensure a gains file was uploaded or placed under GPFS for the session.")
 
-                dispatch_motioncor_task(
+                frame_dir = (os.path.dirname(task_dto.frame_path) if task_dto.frame_path
+                             else self.params.camera_directory)
+                if not frame_dir or not find_matching_file(frame_dir, task_dto.frame_name):
+                    searched = self.params.frames_directory or frame_dir
+                    return {"error": f"Movie not found: {task_dto.frame_name} (looked in {searched}"
+                                     + (" and its subfolders)" if self.params.frames_directory else ")")}
+
+                sent = dispatch_motioncor_task(
                     task_id=task_dto.task_id,
                     gain_path=gain_path,
                     full_image_path=abs_file_path,
@@ -673,14 +897,34 @@ class LeginonFrameTransferJobService:
                     defects_path=defects_path,
                     motioncor_settings=settings
                 )
+                if not sent:
+                    return {"error": "Could not send the movie to the MotionCor plugin"}
 
                 return {"message": f"Converting to motioncor on the way! {abs_file_path}"}
 
         except Exception as e:
             return {"error": str(e)}
 
+    def _grid_image_names(self) -> set:
+        """File names of the session's grid images: the atlas tiles."""
+        try:
+            self.open_leginon_connection()
+            self.leginon_db_connection.ping(reconnect=True)
+            self.leginon_cursor.execute(
+                "SELECT a.filename FROM AcquisitionImageData a JOIN SessionData s ON a.`REF|SessionData|session` = s.DEF_id "
+                "WHERE s.name = %s AND a.label = %s", (self.params.session_name, "Grid"))
+            return {row["filename"] for row in self.leginon_cursor.fetchall()}
+        except Exception:
+            logger.exception("Could not list the grid images of %s; the atlas comes last", self.params.session_name)
+            return set()
+
     def create_atlas_pics(self, session_name: str, db_session: Session,magellon_session :Msession):
         try:
+            # The atlas comes after every image: a long import leaves the
+            # Leginon connection idle past the server's wait_timeout (8 h),
+            # which closed it and lost the atlas. Reconnect first.
+            self.open_leginon_connection()
+            self.leginon_db_connection.ping(reconnect=True)
             # Execute the first query to get session_id
             query = "SELECT SessionData.DEF_id FROM SessionData WHERE SessionData.name = %s"
             self.leginon_cursor.execute(query, (session_name,))
@@ -688,7 +932,7 @@ class LeginonFrameTransferJobService:
             leginon_session_id = session_result["DEF_id"]
 
         except Exception as e:
-            print(f"Error fetching session_id: {e}")
+            logger.error("Atlas for %s: could not read the Leginon session: %s", session_name, e)
             return {"error": f"Error fetching session_id: {e}"}
 
         query1 = "SELECT * FROM ImageTargetListData WHERE `REF|SessionData|session` = %s AND mosaic = %s"
@@ -729,10 +973,7 @@ class LeginonFrameTransferJobService:
                 "delta_row": row['delta row'],
                 "delta_column": row['delta column']
             }
-            if label_match in label_objects:
-                label_objects[label_match].append(obj)
-            else:
-                label_objects[""] = [obj]
+            label_objects.setdefault(label_match or "", []).append(obj)
 
         # images = create_atlas_images(session_id, label_objects)
         # Leginon is queried by its session name; the pictures go to the

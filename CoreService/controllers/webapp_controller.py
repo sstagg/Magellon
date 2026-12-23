@@ -3,7 +3,7 @@ from datetime import datetime
 import json
 import os
 import uuid
-from typing import List, Optional, Dict
+from typing import List, Literal, Optional, Dict
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -17,6 +17,9 @@ from config import FFT_SUB_URL, IMAGE_SUB_URL, THUMBNAILS_SUB_URL, app_settings,
 from database import get_db
 from lib.image_not_found import get_image_not_found
 from models.pydantic_models import SessionDto, ImageDto
+from core.run_log import read_run_log_command
+from services.image_filter import FilterError, SortField, parse_filter
+from services.image_query import filter_summary, image_path, list_images
 from models.sqlalchemy_models import Image, Msession, ImageMetaData, ImageMetaDataCategory
 from repositories.image_repository import ImageRepository
 from repositories.session_repository import SessionRepository
@@ -92,6 +95,22 @@ def get_session_mags(
         raise DatabaseError("session magnifications query failed") from e
 
 
+def _session_for(db_session: Session, user_id: UUID, session_name: Optional[str]) -> Msession:
+    msession = db_session.query(Msession).filter(Msession.name == session_name).first()
+    if msession is None:
+        raise HTTPException(status_code=404, detail="Session not found")
+    if not check_session_access(user_id, msession.oid, action="read"):
+        raise HTTPException(status_code=403, detail=f"Access denied to session '{session_name}'")
+    return msession
+
+
+def _filter_from(filter_json: Optional[str]):
+    try:
+        return parse_filter(filter_json)
+    except FilterError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+
 @webapp_router.get('/images')
 def get_images_route(
         db_session: Session = Depends(get_db),
@@ -99,115 +118,62 @@ def get_images_route(
         session_name: Optional[str] = Query(None),
         parentId: Optional[UUID] = Query(None),
         page: int = Query(1, alias="page", description="Page number", ge=1),
-        pageSize: int = Query(10, alias="pageSize", description="Number of results per page", le=1000)
+        pageSize: int = Query(10, alias="pageSize", description="Number of results per page", ge=1, le=1000),
+        all_levels: bool = Query(False, description="Every image of the session, not one level of it"),
+        filter: Optional[str] = Query(None, max_length=20000,
+                                      description="Composite filter as JSON (services/image_filter.py)"),
+        include_ancestors: bool = Query(False, description="With a filter, also the images above each match"),
+        search: Optional[str] = Query(None, max_length=200, description="Name contains (ignoring case)"),
+        sort: SortField = Query("related", description="related = images with a parent or children first"),
+        order: Literal["asc", "desc"] = Query("asc"),
 ):
-    # Get the Msession based on the session name
-    msession = db_session.query(Msession).filter(Msession.name == session_name).first()
-    if msession is None:
-        return {"error": "Session not found"}
-
-    # RLS: Check if user has access to this session
-    if not check_session_access(user_id, msession.oid, action="read"):
-        raise HTTPException(
-            status_code=403,
-            detail=f"Access denied to session '{session_name}'"
-        )
-
+    """A session's images, one level (parentId) or all, filtered, sorted and paged in the database."""
+    msession = _session_for(db_session, user_id, session_name)
+    image_filter = _filter_from(filter)
+    access_clause, access_params = get_session_filter_clause(user_id)
     try:
-        session_id_binary = msession.oid.bytes
-    except AttributeError:
-        return {"error": "Invalid session ID"}
-
-    # Calculate offset and limit based on page and pageSize
-    offset = (page - 1) * pageSize
-    limit = pageSize
-
-    try:
-        parent_id_binary = parentId.bytes
-    except AttributeError:
-        parent_id_binary = None
-
-    # RLS: Get filter clause for session-level security
-    filter_clause, filter_params = get_session_filter_clause(user_id)
-
-    count_query = text("""
-         SELECT COUNT(*) FROM image i
-            WHERE (:parentId IS NULL
-            AND i.parent_id IS NULL
-            OR i.parent_id = :parentId)
-            AND i.session_id = :sessionId
-            """ + filter_clause + ";\n        """)
-
-    query = text("""
-        SELECT
-          i.oid,
-          i.name ,
-          i.defocus,
-          i.dose,
-          i.magnification AS mag,
-          i.pixel_size AS pixelSize,
-          i.parent_id,
-          i.binning_x,
-          i.session_id,
-           (
-            SELECT COUNT(*)
-            FROM image c
-            WHERE c.parent_id = i.oid
-              AND c.session_id = i.session_id
-          ) AS children_count
-        FROM image i
-        WHERE (:parentId IS NULL
-        AND i.parent_id IS NULL
-        OR i.parent_id = :parentId)
-        AND i.session_id = :sessionId
-        """ + filter_clause + """
-        LIMIT :limit OFFSET :offset;
-        """)
-    try:
-        # RLS: Merge filter parameters
-        params = {
-            "parentId": parent_id_binary,
-            "sessionId": session_id_binary,
-            "limit": limit,
-            "offset": offset,
-            **filter_params
-        }
-        result = db_session.execute(query, params)
-        rows = result.fetchall()
-        images_as_dict = []
-        for row in rows:
-            image = ImageDto(
-    oid=row.oid,
-    name=row.name,
-    defocus=round(float(row.defocus) * 1.e6, 2) if row.defocus is not None else row.defocus,
-    dose=row.dose,
-    mag=row.mag,
-    pixelSize=round(float(row.pixelSize) * row.binning_x * 1.e10, 3)
-        if row.pixelSize is not None and row.binning_x is not None else None,    parent_id=row.parent_id,
-    session_id=row.session_id,
-    children_count=row.children_count
-)
-            images_as_dict.append(image.dict())
-
-        # total_count = images_as_dict[0]["total_count"] if images_as_dict else 0
-        # return {"total_count": total_count, "result": images_as_dict}
-        # RLS: Use merged params for count query too
-        count_params = {"parentId": parent_id_binary, "sessionId": session_id_binary, **filter_params}
-        count_result = db_session.execute(count_query, count_params)
-        total_count = count_result.scalar()
-        next_page = page + 1 if total_count > page * pageSize else None
-
-        return {
-            "total_count": total_count,
-            "page": page,
-            "pageSize": pageSize,
-            "next_page": next_page,
-            "result": images_as_dict
-        }
-
+        return list_images(
+            db_session, msession.oid.bytes, access_clause, access_params,
+            parent_id=parentId.bytes if parentId else None, all_levels=all_levels,
+            image_filter=image_filter, include_ancestors=include_ancestors, search=search,
+            sort=sort, descending=order == "desc", page=page, page_size=pageSize)
+    except FilterError as e:
+        raise HTTPException(status_code=422, detail=str(e))
     except Exception as e:
         logger.exception("images_query_failed")
         raise DatabaseError("images query failed") from e
+
+
+@webapp_router.get('/images-filter-summary')
+def get_images_filter_summary_route(
+        session_name: str = Query(...),
+        filter: Optional[str] = Query(None, max_length=20000),
+        db_session: Session = Depends(get_db),
+        user_id: UUID = Depends(get_current_user_id),
+):
+    """For the filter dialog: how many images match, and the values each number field has."""
+    msession = _session_for(db_session, user_id, session_name)
+    image_filter = _filter_from(filter)
+    access_clause, access_params = get_session_filter_clause(user_id)
+    try:
+        return filter_summary(db_session, msession.oid.bytes, access_clause, access_params, image_filter)
+    except FilterError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+
+@webapp_router.get('/image-path')
+def get_image_path_route(
+        image_id: UUID = Query(...),
+        db_session: Session = Depends(get_db),
+        user_id: UUID = Depends(get_current_user_id),
+):
+    """An image and the images above it, top level first: to open it in the columns."""
+    db_image = db_session.query(Image).filter(Image.oid == image_id).first()
+    if db_image is None:
+        raise HTTPException(status_code=404, detail="Image not found")
+    if not check_session_access(user_id, db_image.session_id, action="read"):
+        raise HTTPException(status_code=403, detail="Access denied to this image")
+    return image_path(db_session, image_id.bytes)
 
 
 @webapp_router.get('/images/{image_name}')
@@ -479,22 +445,9 @@ def get_image_ctf_data_route(
         raise HTTPException(status_code=500, detail="Invalid CTF data format")
 
 
-    # Defocus1 and Defocus2: Multiply by 10^6 and add units of μm
-    defocus1 = round(float(ctf_data.get('defocus1', 0)) * 1e6, 2) if 'defocus1' in ctf_data else None
-    defocus2 = round(float(ctf_data.get('defocus2', 0)) * 1e6, 2) if 'defocus2' in ctf_data else None
-    angle_astigmatism = round(math.degrees(float(ctf_data.get('angle_astigmatism', 0))), 2) if 'angle_astigmatism' in ctf_data else None
-    resolution = round(float(ctf_data.get('resolution_50_percent', 0)), 2) if 'resolution_50_percent' in ctf_data else None
-
-    result = {
-        "filename": db_image.name,
-        "defocus1": defocus1,
-        "defocus2": defocus2,
-        "angleAstigmatism": angle_astigmatism,
-        "resolution": resolution
-    }
-
-
-    return result
+    # Units, derived values and good-range marks are worked out in one place.
+    from services.ctf_summary import ctf_summary
+    return {"filename": db_image.name, **ctf_summary(ctf_data)}
 
 
 @webapp_router.get('/ctf_image')
@@ -607,6 +560,55 @@ def get_fao_image_route(
         # Add logging if needed, and return an appropriate error response
         print(f"Error fetching CTF image: {e}")
         return get_image_not_found()
+
+
+def _run_log_command(name: str, sessionName: str, sub_url: str, log_suffix: str, db: Session, user_id: UUID) -> dict:
+    session_name = sessionName.lower()
+    if not name or os.path.basename(name) != name or name in (".", ".."):
+        raise HTTPException(status_code=400, detail="Invalid image name")
+    msession = db.query(Msession).filter(Msession.name == session_name).first()
+    if not msession:
+        raise HTTPException(status_code=404, detail="Session not found")
+    if not check_session_access(user_id, msession.oid, action="read"):
+        logger.warning(f"SECURITY: User {user_id} denied run command access for session: {session_name}")
+        raise HTTPException(status_code=403, detail="Access denied to this session")
+    log_path = os.path.join(app_settings.directory_settings.MAGELLON_HOME_DIR, session_name, sub_url,
+                            name, f"{name}{log_suffix}")
+    return {"command": read_run_log_command(log_path)}
+
+
+@webapp_router.get('/fao_command')
+def get_fao_command_route(
+    name: str,
+    sessionName: str,
+    db: Session = Depends(get_db),
+    user_id: UUID = Depends(get_current_user_id)
+):
+    """
+    The MotionCor command that produced an image's frame alignment results.
+    ``command`` is null for images processed before run logs were kept.
+
+    **Requires:** Authentication
+    **Security:** User must have access to the session
+    """
+    return _run_log_command(name, sessionName, FAO_SUB_URL, "_motioncor.log", db, user_id)
+
+
+@webapp_router.get('/ctf_command')
+def get_ctf_command_route(
+    name: str,
+    sessionName: str,
+    db: Session = Depends(get_db),
+    user_id: UUID = Depends(get_current_user_id)
+):
+    """
+    The CTFFIND command that produced an image's CTF results.
+    ``command`` is null for images processed before run logs were kept.
+
+    **Requires:** Authentication
+    **Security:** User must have access to the session
+    """
+    return _run_log_command(name, sessionName, CTF_SUB_URL, "_ctffind.log", db, user_id)
 
 
 @webapp_router.get('/image_info')

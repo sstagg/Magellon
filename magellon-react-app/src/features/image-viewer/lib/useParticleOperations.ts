@@ -1,3 +1,6 @@
+import { pointFromBackendPick } from '../model/particleSettingsCore.ts';
+import type { BackendPick } from '../model/particleSettingsTypes.ts';
+import { fetchImageShape } from '../../particle-picking/api/ParticlePickingRestService.ts';
 import type React from 'react';
 import { useState, useEffect, useCallback, useRef } from 'react';
 import type { ParticlePickingDto } from '../../../entities/particle-picking/types.ts';
@@ -5,6 +8,7 @@ import type ImageInfoDto from '../../../entities/image/types.ts';
 import { settings } from '../../../shared/config/settings.ts';
 import { apiErrorMessage } from '../../../shared/api/apiError.ts';
 import { useImageViewerStore } from '../model/imageViewerStore.ts';
+import { pickDrafts, picksDiffer } from '../model/pickDrafts.ts';
 
 // API path for the particle-picking feature endpoints. Lifted from
 // the legacy ``/plugins/pp/template-pick`` URL in PI-4 — these aren't
@@ -41,25 +45,13 @@ export interface PickDispatchResponse {
     task_id: string;
 }
 
-export type Tool = 'add' | 'remove' | 'select' | 'move' | 'box' | 'auto' | 'brush' | 'pan' | 'lasso' | 'sam2';
+export type Tool = 'add' | 'remove' | 'select' | 'move' | 'box' | 'auto' | 'brush' | 'pan' | 'lasso' | 'sam2' | 'ruler';
 export type ViewMode = 'normal' | 'overlay' | 'heatmap' | 'comparison';
 
 export function clampConfidence(value: unknown, fallback = 1): number {
     const n = typeof value === 'number' ? value : Number(value);
     if (!Number.isFinite(n)) return fallback;
     return Math.max(0, Math.min(n, 1));
-}
-
-export function confidenceFromScore(score: unknown, isLogLikelihood = false): number {
-    const n = typeof score === 'number' ? score : Number(score);
-    if (!Number.isFinite(n)) return 0;
-    if (!isLogLikelihood) return clampConfidence(n, 0);
-    if (n >= 0) {
-        const z = Math.exp(-n);
-        return 1 / (1 + z);
-    }
-    const z = Math.exp(n);
-    return z / (1 + z);
 }
 
 export function pointRadius(point: Point, fallback: number): number {
@@ -83,6 +75,8 @@ interface UseParticleOperationsParams {
     /** Called periodically during RMQ dispatch polling to refresh the IPP list.
      *  May return the updated list so the poller can detect when the new IPP appeared. */
     onRefreshIppList?: () => Promise<ParticlePickingDto[] | undefined> | void;
+    /** The image's records as saved on the server, to tell unsaved picks apart. */
+    savedPickings?: ParticlePickingDto[] | null;
 }
 
 export function useParticleOperations({
@@ -96,6 +90,7 @@ export function useParticleOperations({
     showSnackbar,
     onIppSaved,
     onRefreshIppList,
+    savedPickings,
 }: UseParticleOperationsParams) {
     const { setSelectedParticlePicking } = useImageViewerStore();
     const [particles, setParticles] = useState<Point[]>([]);
@@ -109,12 +104,56 @@ export function useParticleOperations({
     const [sam2MaskPolygon, setSam2MaskPolygon] = useState<number[][]>([]);
     // [height, width] of the coord space particles live in — set by the picker
     // backend so the canvas can size its viewBox to match particle positions.
-    const [imageShape, setImageShape] = useState<[number, number] | null>(null);
+    const [knownShape, setImageShape] = useState<[number, number] | null>(null);
+    // The image's real size, the screen picture's size (only a stand-in), and
+    // whether these are old hand picks whose scale was never recorded.
+    const [realShape, setRealShape] = useState<[number, number] | null>(null);
+    // Circle sizes for drawing picks, from the backend with the image size.
+    const [circleSizes, setCircleSizes] = useState<{ defaultRadius: number; maxRadius: number } | null>(null);
+    const [realShapeFailed, setRealShapeFailed] = useState(false);
+    const [naturalShape, setNaturalShape] = useState<[number, number] | null>(null);
+    const [scaleUnknown, setScaleUnknown] = useState(false);
+    const imageShape = knownShape
+        ?? (scaleUnknown || realShapeFailed ? naturalShape : realShape);
+
+    useEffect(() => {
+        const oid = selectedImage?.oid;
+        let current = true;
+        setRealShape(null);
+        setCircleSizes(null);
+        setRealShapeFailed(false);
+        setNaturalShape(null);
+        if (!oid) return;
+        fetchImageShape(oid)
+            .then((info) => {
+                if (!current) return;
+                setRealShape(info.image_shape);
+                setCircleSizes({ defaultRadius: info.default_radius, maxRadius: info.max_radius });
+            })
+            .catch(() => { if (current) setRealShapeFailed(true); });
+        return () => { current = false; };
+    }, [selectedImage?.oid]);
 
     // Prevents the "update IPP on particles change" effect from firing when
     // particles were just loaded from the IPP (not modified by the user).
     const isLoadingFromIpp = useRef(false);
     const lastImageIdRef = useRef<string | null | undefined>(undefined);
+    // Latest picks / record / saved copies, read when the image changes.
+    const particlesRef = useRef<Point[]>([]);
+    particlesRef.current = particles;
+    const recordRef = useRef<ParticlePickingDto | null>(null);
+    recordRef.current = selectedParticlePicking;
+    const savedPickingsRef = useRef(savedPickings);
+    savedPickingsRef.current = savedPickings;
+
+    /** Whether the picks on screen differ from what the server has. */
+    const hasUnsavedPicks = useCallback((): boolean => {
+        const record = recordRef.current;
+        const current = particlesRef.current;
+        if (!record) return current.length > 0;
+        const saved = savedPickingsRef.current?.find((r) => r.oid === record.oid);
+        return picksDiffer(current, (saved?.data_json as Point[] | undefined) ?? []);
+    }, []);
 
     const [stats, setStats] = useState({
         total: 0,
@@ -177,13 +216,27 @@ export function useParticleOperations({
         }
         if (lastImageIdRef.current === imageId) return;
 
+        // Keep the picks the user hasn't saved (hand edits, or a preview)
+        // for the image they are leaving; they come back with it.
+        const leaving = lastImageIdRef.current;
+        const record = recordRef.current;
+        if (leaving && (!record || record.image_id === leaving) && hasUnsavedPicks()) {
+            pickDrafts.set(leaving, {
+                recordOid: record?.oid ?? null,
+                recordName: record?.name ?? null,
+                particles: particlesRef.current,
+            });
+            showSnackbar('Unsaved picks are kept for that image while this page is open. '
+                + 'Go back and Save (Ctrl+S) to keep them.', 'info');
+        }
+
         lastImageIdRef.current = imageId;
         isLoadingFromIpp.current = true;
         setParticles([]);
         setSelectedParticles(new Set());
         setHistory([[]]);
         setHistoryIndex(0);
-        setImageShape(null);
+        setImageShape(null); setScaleUnknown(false);
         setIsAutoPickingRunning(false);
         setAutoPickingProgress(0);
         setSelectedParticlePicking(null);
@@ -202,9 +255,39 @@ export function useParticleOperations({
             setSelectedParticles(new Set());
             setHistory([[]]);
             setHistoryIndex(0);
-            setImageShape(null);
+            setImageShape(null); setScaleUnknown(false);
             updateStats([]);
             setSelectedParticlePicking(null);
+            return;
+        }
+
+        // The size these picks were measured on, saved with them.
+        let shape: [number, number] | null = null;
+        if (selectedParticlePicking) {
+            try {
+                const meta = JSON.parse(selectedParticlePicking.data || '{}');
+                if (Array.isArray(meta.image_shape) && meta.image_shape.length === 2) {
+                    shape = [meta.image_shape[0], meta.image_shape[1]];
+                }
+            } catch { /* ignore malformed data */ }
+            const saved = savedPickingsRef.current?.find((r) => r.oid === selectedParticlePicking.oid);
+            const savedPicks = (saved?.data_json as Point[] | undefined) ?? [];
+            // Older hand picks were saved without it: don't guess.
+            setScaleUnknown(!shape && savedPicks.some((p) => p.type === 'manual'));
+            setImageShape(shape);
+        }
+
+        const draft = pickDrafts.get(selectedImage?.oid);
+        if (selectedParticlePicking && draft && draft.recordOid === selectedParticlePicking.oid) {
+            // Unsaved picks left on this image: show them, and let the
+            // record sync them so Save stores them.
+            isLoadingFromIpp.current = false;
+            setParticles(draft.particles);
+            setHistory([[...draft.particles]]);
+            setHistoryIndex(0);
+            updateStats(draft.particles);
+            showSnackbar(`Restored ${draft.particles.length} unsaved picks in "${draft.recordName ?? 'this record'}". `
+                + 'Save (Ctrl+S) to keep them.', 'warning');
             return;
         }
 
@@ -221,38 +304,39 @@ export function useParticleOperations({
                 isLoadingFromIpp.current = true;
                 setParticles(parsedParticles);
                 updateStats(parsedParticles);
-
-                // Try to read image_shape stored by the backend when saving picks.
-                let shape: [number, number] | null = null;
-                if (selectedParticlePicking.data) {
-                    try {
-                        const meta = JSON.parse(selectedParticlePicking.data);
-                        if (Array.isArray(meta.image_shape) && meta.image_shape.length === 2) {
-                            shape = [meta.image_shape[0], meta.image_shape[1]];
-                        }
-                    } catch { /* ignore malformed data */ }
-                }
-                // Fallback: derive from particle bounding box so the canvas
-                // coordinate space matches the MRC pixel space.
-                if (!shape && parsedParticles.length > 0) {
-                    const maxX = Math.max(...parsedParticles.map(p => p.x));
-                    const maxY = Math.max(...parsedParticles.map(p => p.y));
-                    // Add a small margin so particles near the edge aren't clipped.
-                    shape = [Math.round(maxY * 1.05), Math.round(maxX * 1.05)];
-                }
-                setImageShape(shape);
             } catch (error) {
                 console.error('Error parsing particles:', error);
                 showSnackbar('Error loading particles', 'error');
             }
+        } else if (!selectedParticlePicking && draft && draft.recordOid === null) {
+            // A preview made without a record: show it again.
+            isLoadingFromIpp.current = true;
+            setParticles(draft.particles);
+            setHistory([[...draft.particles]]);
+            setHistoryIndex(0);
+            updateStats(draft.particles);
+            showSnackbar('Restored the unsaved preview for this image. '
+                + 'Choose or create a picking record and Save to keep it.', 'warning');
         } else {
             isLoadingFromIpp.current = true;
             setParticles([]);
             setHistory([[]]);
             setHistoryIndex(0);
-            setImageShape(null);
+            setImageShape(null); setScaleUnknown(false);
         }
     }, [selectedParticlePicking?.oid, selectedImage?.oid, setSelectedParticlePicking, updateStats]); // eslint-disable-line react-hooks/exhaustive-deps
+
+    // Closing or reloading the page loses unsaved picks: ask first.
+    useEffect(() => {
+        const warn = (e: BeforeUnloadEvent) => {
+            if (pickDrafts.size() > 0 || hasUnsavedPicks()) {
+                e.preventDefault();
+                e.returnValue = '';
+            }
+        };
+        window.addEventListener('beforeunload', warn);
+        return () => window.removeEventListener('beforeunload', warn);
+    }, [hasUnsavedPicks]);
 
     // Sync the store's selectedParticlePicking when the user edits particles.
     // Skip when particles were just loaded from the IPP to avoid an
@@ -266,7 +350,8 @@ export function useParticleOperations({
             const updatedIpp = {
                 ...selectedParticlePicking,
                 data_json: particles,
-                temp: JSON.stringify(particles)
+                temp: JSON.stringify(particles),
+                image_shape: scaleUnknown ? null : imageShape,
             };
             handleIppUpdate(updatedIpp);
         }
@@ -424,22 +509,7 @@ export function useParticleOperations({
                 if (Array.isArray(result.image_shape) && result.image_shape.length === 2) {
                     setImageShape([result.image_shape[0], result.image_shape[1]]);
                 }
-                const threshold = Number(pickerParams.threshold ?? 0.4);
-                autoParticles = (result.particles || []).map((p: { x: number; y: number; score?: number; radius?: number }, idx: number) => {
-                    const score = Number(p.score ?? 0);
-                    const radius = Number(p.radius);
-                    return {
-                        x: p.x,
-                        y: p.y,
-                        id: `auto-${Date.now()}-${idx}`,
-                        type: 'auto' as const,
-                        confidence: confidenceFromScore(score),
-                        score,
-                        radius: Number.isFinite(radius) && radius > 0 ? radius : undefined,
-                        class: score >= threshold ? '1' : '4',
-                        timestamp: Date.now(),
-                    };
-                });
+                autoParticles = (result.particles || []).map((p: BackendPick, idx: number) => pointFromBackendPick(p, 'auto', idx));
 
                 const updatedParticles = [...particles, ...autoParticles];
                 setParticles(updatedParticles);
@@ -662,6 +732,9 @@ export function useParticleOperations({
         isAutoPickingRunning,
         autoPickingProgress,
         imageShape,
+        circleSizes,
+        setNaturalShape,
+        scaleUnknown,
         setImageShape,
         addToHistory,
         undo,

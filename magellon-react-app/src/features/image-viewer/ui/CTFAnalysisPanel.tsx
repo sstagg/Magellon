@@ -36,24 +36,35 @@ import {
     AlertCircle,
 } from "lucide-react";
 import { Timeline } from "@mui/icons-material";
+import { RunCommand } from "./RunCommand.tsx";
 
 /** Per-image CTF estimation results rendered by this panel. */
+/** All values and marks come from the backend (services/ctf_summary.py). */
 export interface CtfData {
     defocus1: number;
     defocus2: number;
     angleAstigmatism: number;
-    resolution: number;
+    /** Missing when only CTFFIND's own estimate is available. */
+    resolution: number | null;
+    astigmatism: number | null;          // |defocus1 - defocus2|, µm
+    meanDefocus: number | null;          // µm
+    astigmatismPercent: number | null;
+    good: { defocus1: boolean; defocus2: boolean; resolution: boolean };
 }
 
 export interface CTFAnalysisPanelProps {
     ctfData: CtfData | null;
     isLoading: boolean;
     error: unknown;
-    onRefresh: () => void;
+    /** Without it (a test's fixed result) there is no Refresh or Export. */
+    onRefresh?: () => void;
     powerspecUrl: string | null;
     isPowerspecLoading: boolean;
     plotsUrl: string | null;
     isPlotsLoading: boolean;
+    command: string | null;
+    isCommandLoading: boolean;
+    isCommandError: boolean;
     isMobile: boolean;
 }
 
@@ -66,6 +77,9 @@ export const CTFAnalysisPanel: React.FC<CTFAnalysisPanelProps> = ({
     isPowerspecLoading,
     plotsUrl,
     isPlotsLoading,
+    command,
+    isCommandLoading,
+    isCommandError,
     isMobile,
 }) => {
     const theme = useTheme();
@@ -86,6 +100,12 @@ export const CTFAnalysisPanel: React.FC<CTFAnalysisPanelProps> = ({
     return (
         <>
         <Stack spacing={4}>
+            <RunCommand
+                title="CTFFIND command"
+                command={command}
+                isLoading={isCommandLoading}
+                isError={isCommandError}
+            />
             {isLoading ? (
                 <Stack spacing={3}>
                     {/* Loading skeleton for metrics */}
@@ -190,7 +210,7 @@ export const CTFAnalysisPanel: React.FC<CTFAnalysisPanelProps> = ({
                                 </Box>
                             </Box>
 
-                            {!isMobile && (
+                            {!isMobile && onRefresh && (
                                 <ButtonGroup variant="outlined" size="small">
                                     <Button startIcon={<RefreshIcon />} onClick={onRefresh}>
                                         Refresh
@@ -247,7 +267,7 @@ export const CTFAnalysisPanel: React.FC<CTFAnalysisPanelProps> = ({
                                         >
                                             <Target size={20} />
                                         </Box>
-                                        {ImageCtfData.defocus1 >= 0.5 && ImageCtfData.defocus1 <= 3.0 && (
+                                        {ImageCtfData.good?.defocus1 && (
                                             <CheckCircleIcon sx={{ color: 'success.main', fontSize: 20 }} />
                                         )}
                                     </Box>
@@ -340,7 +360,7 @@ export const CTFAnalysisPanel: React.FC<CTFAnalysisPanelProps> = ({
                                         >
                                             <Target size={20} />
                                         </Box>
-                                        {ImageCtfData.defocus2 >= 0.5 && ImageCtfData.defocus2 <= 3.0 && (
+                                        {ImageCtfData.good?.defocus2 && (
                                             <CheckCircleIcon sx={{ color: 'success.main', fontSize: 20 }} />
                                         )}
                                     </Box>
@@ -521,7 +541,7 @@ export const CTFAnalysisPanel: React.FC<CTFAnalysisPanelProps> = ({
                                         >
                                             <BarChart3 size={20} />
                                         </Box>
-                                        {ImageCtfData.resolution <= 3.5 && (
+                                        {ImageCtfData.good?.resolution && (
                                             <CheckCircleIcon sx={{ color: 'success.main', fontSize: 20 }} />
                                         )}
                                     </Box>
@@ -535,7 +555,7 @@ export const CTFAnalysisPanel: React.FC<CTFAnalysisPanelProps> = ({
                                             fontFamily: 'monospace',
                                         }}
                                     >
-                                        {ImageCtfData.resolution?.toFixed(2)}
+                                        {ImageCtfData.resolution?.toFixed(2) ?? '—'}
                                         <Typography
                                             component="span"
                                             variant="body1"
@@ -796,7 +816,7 @@ export const CTFAnalysisPanel: React.FC<CTFAnalysisPanelProps> = ({
                                             Defocus Difference
                                         </Typography>
                                         <Typography variant="body1" sx={{ fontWeight: 600, mt: 0.5 }}>
-                                            {Math.abs(ImageCtfData.defocus1 - ImageCtfData.defocus2)?.toFixed(3)} μm
+                                            {ImageCtfData.astigmatism ?? '—'} μm
                                         </Typography>
                                     </Box>
                                 </Grid>
@@ -817,7 +837,7 @@ export const CTFAnalysisPanel: React.FC<CTFAnalysisPanelProps> = ({
                                             Average Defocus
                                         </Typography>
                                         <Typography variant="body1" sx={{ fontWeight: 600, mt: 0.5 }}>
-                                            {((ImageCtfData.defocus1 + ImageCtfData.defocus2) / 2)?.toFixed(3)} μm
+                                            {ImageCtfData.meanDefocus ?? '—'} μm
                                         </Typography>
                                     </Box>
                                 </Grid>
@@ -838,8 +858,7 @@ export const CTFAnalysisPanel: React.FC<CTFAnalysisPanelProps> = ({
                                             Astigmatism Ratio
                                         </Typography>
                                         <Typography variant="body1" sx={{ fontWeight: 600, mt: 0.5 }}>
-                                            {(Math.abs(ImageCtfData.defocus1 - ImageCtfData.defocus2) /
-                                                ((ImageCtfData.defocus1 + ImageCtfData.defocus2) / 2) * 100)?.toFixed(1)}%
+                                            {ImageCtfData.astigmatismPercent ?? '—'}%
                                         </Typography>
                                     </Box>
                                 </Grid>

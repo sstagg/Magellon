@@ -15,6 +15,7 @@ import { useState, useEffect } from "react";
 import { Beaker } from "lucide-react";
 import { MotionCorForm } from "../../features/run-job/ui/MotionCorForm.tsx";
 import { CTFForm } from "../../features/run-job/ui/CTFForm.tsx";
+import { useDrawerOpen } from '../../shared/lib/useDrawerOpen.ts';
 
 type PipelineType = 'frame_alignment' | 'ctf';
 
@@ -28,27 +29,11 @@ export const RunJobPageView = () => {
     const [selectedPipeline, setSelectedPipeline] = useState<PipelineType>('frame_alignment');
 
     // Drawer state for layout
-    const [isDrawerOpen, setIsDrawerOpen] = useState(() => {
-        const savedState = localStorage.getItem('drawerOpen');
-        return savedState ? JSON.parse(savedState) : false;
-    });
+    const isDrawerOpen = useDrawerOpen();
 
     const handlePipelineChange = (event: SelectChangeEvent) => {
         setSelectedPipeline(event.target.value as PipelineType);
     };
-
-    useEffect(() => {
-        const handleStorageChange = () => {
-            const savedState = localStorage.getItem('drawerOpen');
-            setIsDrawerOpen(savedState ? JSON.parse(savedState) : false);
-        };
-        window.addEventListener('storage', handleStorageChange);
-        const interval = setInterval(handleStorageChange, 100);
-        return () => {
-            window.removeEventListener('storage', handleStorageChange);
-            clearInterval(interval);
-        };
-    }, []);
 
     const handleSuccess = (taskId: string, sessionName: string) => {
         console.log(`Task ${taskId} created for session ${sessionName}`);

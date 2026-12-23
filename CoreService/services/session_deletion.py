@@ -23,7 +23,7 @@ from config import MAGELLON_HOME_DIR, MAGELLON_JOBS_DIR
 from database import session_local
 from models.sqlalchemy_models import (
     Artifact, Atlas, Image, ImageJob, ImageJobTask, ImageMetaData, JobEvent,
-    Msession, PipelineRun, SampleMaterial,
+    Msession, PipelineRun, SampleMaterial, TaskResultDeadLetter, TaskResultReceipt,
 )
 
 logger = logging.getLogger(__name__)
@@ -46,12 +46,33 @@ def find_session(name: str) -> Optional[Msession]:
 
 
 def other_jobs(session_id, job_id) -> int:
-    """How many jobs besides ``job_id`` wrote into this session."""
+    """How many jobs besides ``job_id`` wrote into this session.
+
+    An export only reads it, so it doesn't count."""
     db = session_local()
     try:
-        return (db.query(ImageJob).filter(ImageJob.msession_id == str(session_id), ImageJob.oid != job_id).count())
+        return (db.query(ImageJob)
+                .filter(ImageJob.msession_id == str(session_id), ImageJob.oid != job_id,
+                        or_(ImageJob.plugin_id.is_(None), ImageJob.plugin_id != "session-export"))
+                .count())
     finally:
         db.close()
+
+
+def _cancel_plugin_work(job_ids) -> None:
+    """Tell the plugins to skip the deleted session's queued tasks, and mark
+    its finished imports stopped so their late results are dropped."""
+    from services import import_queue
+    from services.job_manager import job_manager
+
+    for job_id in (str(j) for j in job_ids):
+        try:
+            row = import_queue.get(job_id)
+            if row is not None and row.status == import_queue.DONE:
+                import_queue.mark_stopped(job_id, "Its session was deleted.")
+            job_manager.request_cancel(job_id)
+        except Exception:
+            logger.warning("[session-delete] could not cancel the plugin work of job %s", job_id, exc_info=True)
 
 
 def delete_session(session_id) -> dict:
@@ -81,6 +102,11 @@ def delete_session(session_id) -> dict:
         counts["metadata"] = db.query(ImageMetaData).filter(or_(
             _in(ImageMetaData.image_id, image_ids), _in(ImageMetaData.job_id, job_ids),
             _in(ImageMetaData.task_id, task_ids))).delete(synchronize_session=False)
+        # Result receipts and dead letters keep the job / task ids as text.
+        job_texts, task_texts = [str(j) for j in job_ids], [str(t) for t in task_ids]
+        for model in (TaskResultReceipt, TaskResultDeadLetter):
+            db.query(model).filter(or_(_in(model.job_id, job_texts), _in(model.task_id, task_texts))
+                                   ).delete(synchronize_session=False)
         counts["tasks"] = db.query(ImageJobTask).filter(_in(ImageJobTask.oid, task_ids)).delete(synchronize_session=False)
         # Images point at their parent image and their atlas; unlink first.
         db.query(Image).filter(Image.session_id == session_id).update(
@@ -100,6 +126,10 @@ def delete_session(session_id) -> dict:
         raise
     finally:
         db.close()
+
+    # Its jobs' work still waiting in the plugins (e.g. MotionCor movies of a
+    # finished import) is cancelled, and late results are dropped.
+    _cancel_plugin_work(job_ids)
 
     # Files, once the records are gone.
     removed_dirs = 0

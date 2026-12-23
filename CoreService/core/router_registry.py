@@ -27,6 +27,7 @@ from controllers.particle_export_pipeline_controller import particle_export_pipe
 from controllers.particle_picking_controller import particle_picking_router
 from controllers.pipelines_controller import pipelines_router
 from controllers.relion_controller import relion_router
+from controllers.session_export_controller import session_export_router
 from controllers.schema_controller import schema_router
 from controllers.slack_controller import slack_router
 from controllers.system_stats_controller import system_stats_router
@@ -55,6 +56,7 @@ def register_routers(app: FastAPI) -> None:
         (db_router, "Database", "/db"), (export_router, "Export", "/export"),
         (import_router, "Import", "/export"), (relion_router, "RELION", "/export"),
         (particle_export_pipeline_router, "Particle Export Pipeline", "/export"),
+        (session_export_router, "Session Export", "/export"),
         (camera_router, "Cameras", "/db/cameras"),
         (image_meta_data_category_router, "MetaData Category", "/db/meta-data-category"),
         (image_meta_data_router, "MetaData", "/db/meta-data"),

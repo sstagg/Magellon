@@ -14,6 +14,7 @@ import TabContext from "@mui/lab/TabContext";
 import TabList from "@mui/lab/TabList";
 import {ImportIcon} from "lucide-react";
 import {SerialEMImportComponent} from "../../features/data-import/ui/SerialEmImportComponent.tsx";
+import { useDrawerOpen } from '../../shared/lib/useDrawerOpen.ts';
 
 const _BASE_URL = settings.ConfigData.SERVER_API_URL;
 const DRAWER_WIDTH = 240;
@@ -25,27 +26,7 @@ export const ImportPageView = () => {
 
     const [value, setValue] = useState('1');
 
-    // Track drawer state from localStorage to adjust layout
-    const [isDrawerOpen, setIsDrawerOpen] = useState(() => {
-        const savedState = localStorage.getItem('drawerOpen');
-        return savedState ? JSON.parse(savedState) : false;
-    });
-
-    // Listen for drawer state changes
-    useEffect(() => {
-        const handleStorageChange = () => {
-            const savedState = localStorage.getItem('drawerOpen');
-            setIsDrawerOpen(savedState ? JSON.parse(savedState) : false);
-        };
-
-        window.addEventListener('storage', handleStorageChange);
-        const interval = setInterval(handleStorageChange, 100);
-
-        return () => {
-            window.removeEventListener('storage', handleStorageChange);
-            clearInterval(interval);
-        };
-    }, []);
+    const isDrawerOpen = useDrawerOpen();
 
     const handleChange = (event: React.SyntheticEvent, newValue: string) => {
         setValue(newValue);

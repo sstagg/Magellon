@@ -38,13 +38,13 @@ import {
 import type ImageInfoDto from "../../../entities/image/types.ts";
 import { settings } from "../../../shared/config/settings.ts";
 import ImageViewer from "./ImageViewer.tsx";
-import { ParticleSessionDialog } from "./ParticleSessionDialog.tsx";
-import { useImageParticlePickings, useUpdateParticlePicking } from "../../../features/particle-picking/api/ParticlePickingRestService.ts";
+import { fetchImageShape, useImageParticlePickings, useUpdateParticlePicking } from "../../../features/particle-picking/api/ParticlePickingRestService.ts";
 import type { ParticlePickingDto } from "../../../entities/particle-picking/types.ts";
 import { useFetchImageCtfInfo } from "../../../features/ctf-analysis/api/CtfRestService.ts";
 import MetadataExplorer from "./MetadataExplorer.tsx";
-import { useFetchImageMetaData } from "../api/ImageMetaDataRestService.ts";
+import { useFetchImageMetaData, useFetchRunCommand } from "../api/ImageMetaDataRestService.ts";
 import { useImageViewerStore } from '../model/imageViewerStore.ts';
+import { pickDrafts } from '../model/pickDrafts.ts';
 import {ParticlePickingTab} from "./ParticlePickingTab.tsx";
 import { useAuthenticatedImage } from '../../../shared/lib/useAuthenticatedImage.ts';
 import { ImageInfoHeader } from "./ImageInfoHeader.tsx";
@@ -70,6 +70,19 @@ export const ImageInspector: React.FC<SoloImageViewerProps> = ({ selectedImage }
     // Detection overlay — populated by ImageDetectionToolbar after a job completes
     const [detectionOverlay, setDetectionOverlay] = useState<DetectionResult | null>(null);
 
+    // The full image's size and Å per pixel, for the ruler (from the backend).
+    const [measure, setMeasure] = useState<{ imageShape: [number, number]; angstromPerPixel?: number | null } | null>(null);
+    useEffect(() => {
+        const oid = selectedImage?.oid;
+        let current = true;
+        setMeasure(null);
+        if (!oid) return;
+        fetchImageShape(String(oid))
+            .then((info) => { if (current) setMeasure({ imageShape: info.image_shape, angstromPerPixel: info.angstrom_per_pixel }); })
+            .catch(() => { /* the ruler falls back to screen pixels */ });
+        return () => { current = false; };
+    }, [selectedImage?.oid]);
+
     // UI state
     const [imageError, setImageError] = useState<string | null>(null);
     const [isInfoExpanded] = useState(!isMobile);
@@ -83,7 +96,6 @@ export const ImageInspector: React.FC<SoloImageViewerProps> = ({ selectedImage }
     const {
         activeTab,
         selectedParticlePicking,
-        isParticlePickingDialogOpen,
         currentSession,
         scale,
         setScale,
@@ -124,6 +136,7 @@ export const ImageInspector: React.FC<SoloImageViewerProps> = ({ selectedImage }
         ? `${BASE_URL}/ctf_image?image_type=plots&name=${encodeURIComponent(selectedImage.name)}&sessionName=${sessionName}`
         : null;
     const { imageUrl: authenticatedCtfPlotsUrl, isLoading: isCtfPlotsLoading } = useAuthenticatedImage(ctfPlotsUrl);
+    const { data: ctfCommand, isLoading: isCtfCommandLoading, isError: isCtfCommandError } = useFetchRunCommand('ctf', selectedImage?.name, sessionName, isCtfTab);
 
     // Only fetch FAO images when Frame Alignment tab is active
     const isFaoTab = activeTab === '6';
@@ -136,6 +149,7 @@ export const ImageInspector: React.FC<SoloImageViewerProps> = ({ selectedImage }
         ? `${BASE_URL}/fao_image?image_type=two&name=${encodeURIComponent(selectedImage.name)}&sessionName=${sessionName}`
         : null;
     const { imageUrl: authenticatedFaoTwoUrl, isLoading: isFaoTwoLoading } = useAuthenticatedImage(faoImageTwoUrl);
+    const { data: faoCommand, isLoading: isFaoCommandLoading, isError: isFaoCommandError } = useFetchRunCommand('fao', selectedImage?.name, sessionName, isFaoTab);
 
     // Only fetch CTF data when CTF tab is active or has been visited
     const {
@@ -163,6 +177,17 @@ export const ImageInspector: React.FC<SoloImageViewerProps> = ({ selectedImage }
         setDetectionOverlay(null);
         setSelectedParticlePicking(null);
     }, [selectedImage?.oid, setSelectedParticlePicking]);
+
+    // Back on an image with unsaved picks: select their record again, so
+    // the picks are restored (useParticleOperations reads the draft).
+    useEffect(() => {
+        const draft = pickDrafts.get(selectedImage?.oid);
+        if (!draft?.recordOid || !Array.isArray(ImageParticlePickings)) return;
+        if (useImageViewerStore.getState().selectedParticlePicking) return;
+        const record = ImageParticlePickings.find(
+            (r) => r.oid === draft.recordOid && r.image_id === selectedImage?.oid);
+        if (record) setSelectedParticlePicking(record);
+    }, [ImageParticlePickings, selectedImage?.oid, setSelectedParticlePicking]);
 
     // Enhanced tab configuration with dynamic badges
     const tabConfig = useMemo(() => [
@@ -220,19 +245,28 @@ export const ImageInspector: React.FC<SoloImageViewerProps> = ({ selectedImage }
         }
     }, [setActiveTab, handleParticlePickingLoad, handleCtfInfoLoad]);
 
-    const handleSave = useCallback(async () => {
-        if (!selectedParticlePicking) return;
+    const handleSave = useCallback(async (): Promise<boolean> => {
+        // Read the record from the store, not this render: a caller holding
+        // an older handleSave (e.g. Accept in the settings panel) must still
+        // save the latest picks.
+        const record = useImageViewerStore.getState().selectedParticlePicking;
+        if (!record) return false;
 
         try {
             await updatePPMutation.mutateAsync({
-                oid: selectedParticlePicking.oid,
-                image_id: selectedParticlePicking.image_id,
-                data: selectedParticlePicking?.temp
+                oid: record.oid,
+                image_id: record.image_id,
+                data: record.temp ?? JSON.stringify(record.data_json ?? []),
+                image_shape: record.image_shape ?? undefined,
             });
+            pickDrafts.delete(record.image_id);
+            refetchImageParticlePickings();
+            return true;
         } catch (error) {
             console.error('Failed to save particle picking:', error);
+            return false;
         }
-    }, [selectedParticlePicking, updatePPMutation]);
+    }, [updatePPMutation, refetchImageParticlePickings]);
 
     // Dialog handlers
     const handleOpen = () => {
@@ -433,6 +467,7 @@ export const ImageInspector: React.FC<SoloImageViewerProps> = ({ selectedImage }
                                         onScaleChange={setScale}
                                         pan={pan}
                                         onPanChange={setPan}
+                                        measure={measure}
                                     />
                                     <Slider
                                         size="small"
@@ -512,6 +547,9 @@ export const ImageInspector: React.FC<SoloImageViewerProps> = ({ selectedImage }
                                 isPowerspecLoading={isCtfPowerspecLoading}
                                 plotsUrl={authenticatedCtfPlotsUrl}
                                 isPlotsLoading={isCtfPlotsLoading}
+                                command={ctfCommand ?? null}
+                                isCommandLoading={isCtfCommandLoading}
+                                isCommandError={isCtfCommandError}
                                 isMobile={isMobile}
                             />
                         </TabPanel>
@@ -525,6 +563,9 @@ export const ImageInspector: React.FC<SoloImageViewerProps> = ({ selectedImage }
                                 isFaoOneLoading={isFaoOneLoading}
                                 faoTwoUrl={authenticatedFaoTwoUrl}
                                 isFaoTwoLoading={isFaoTwoLoading}
+                                command={faoCommand ?? null}
+                                isCommandLoading={isFaoCommandLoading}
+                                isCommandError={isFaoCommandError}
                                 imageStyle={imageStyle}
                                 isMobile={isMobile}
                             />
@@ -544,12 +585,6 @@ export const ImageInspector: React.FC<SoloImageViewerProps> = ({ selectedImage }
                 </TabContext>
             </Card>
 
-            {/* Particle Picking Dialog */}
-            <ParticleSessionDialog
-                open={isParticlePickingDialogOpen}
-                onClose={closeParticlePickingDialog}
-                ImageDto={selectedImage}
-            />
         </Box>
     );
 };

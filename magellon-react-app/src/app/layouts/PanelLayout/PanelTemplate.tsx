@@ -93,6 +93,8 @@ export const PanelTemplate = () => {
     // Save drawer state to localStorage when it changes
     React.useEffect(() => {
         localStorage.setItem('drawerOpen', JSON.stringify(open));
+        // Pages laid out with fixed positions (e.g. Images) resize on this.
+        window.dispatchEvent(new CustomEvent('drawer-state-changed', { detail: { isOpen: open } }));
     }, [open]);
 
     // Auto-close drawer when screen becomes mobile, but allow manual opening

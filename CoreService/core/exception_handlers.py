@@ -70,8 +70,16 @@ def register_exception_handlers(app: FastAPI, *, is_production: Callable[[], boo
 
     @app.exception_handler(RequestValidationError)
     def handle_request_validation(request, err: RequestValidationError):
-        details = err.errors()
-        content = _error_payload(request, "REQUEST_VALIDATION_ERROR", "Request validation failed", details)
+        # A check that raises ValueError puts the exception object in "ctx",
+        # which JSON can't hold: that crashed this handler (a 500 instead of
+        # the reason). Keep the details as plain text.
+        details = [{**e, "ctx": {k: str(v) for k, v in e["ctx"].items()}} if isinstance(e.get("ctx"), dict) else e
+                   for e in err.errors()]
+        first = details[0] if details else {}
+        reason = str(first.get("msg", "")).removeprefix("Value error, ")
+        field = ".".join(str(p) for p in first.get("loc", ())[1:])
+        message = f"{field}: {reason}" if field and reason else (reason or "Request validation failed")
+        content = _error_payload(request, "REQUEST_VALIDATION_ERROR", message, details)
         content["detail"] = details
         return JSONResponse(
             status_code=422,

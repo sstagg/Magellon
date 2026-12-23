@@ -56,6 +56,7 @@ async def list_all_jobs(plugin_id: Optional[str] = None, limit: int = 100):
     jobs = job_manager.list_jobs(plugin_id=plugin_id, limit=limit)
     _add_task_progress(jobs)
     _add_session_names(jobs)
+    _add_plugin_labels(jobs)
     if plugin_id is None:
         # Imports still waiting in the queue, or still reading their session,
         # have no job row yet; list them too so the Jobs panel shows the
@@ -72,6 +73,26 @@ async def list_all_jobs(plugin_id: Optional[str] = None, limit: int = 100):
         _add_owner_names(waiting)
         jobs = waiting + jobs
     return jobs
+
+
+# Batch picking jobs are all filed under one plugin id (from when the
+# template picker was the only picker); the picker that really runs is in
+# their settings.
+_PICKER_NAMES = {"topaz-particle-picking": "Topaz", "topaz": "Topaz",
+                 "template-picker": "Template picker", "template": "Template picker"}
+
+
+def _add_plugin_labels(jobs: list) -> None:
+    """What to show for each job's plugin in the Jobs panel."""
+    for job in jobs:
+        backend = (job.get("settings") or {}).get("backend") if isinstance(job.get("settings"), dict) else None
+        if backend:
+            job["plugin_label"] = "Particle picking: " + _PICKER_NAMES.get(backend, backend)
+        elif job.get("plugin_id") == "particle-picking/template-picker":
+            # Older runs didn't record their picker: don't guess one.
+            job["plugin_label"] = "Particle picking"
+        else:
+            job["plugin_label"] = job.get("plugin_id")
 
 
 def _add_session_names(jobs: list) -> None:
@@ -156,6 +177,63 @@ def _add_task_progress(jobs: list) -> None:
         if started and 0 < done < total:
             elapsed = (now - datetime.fromisoformat(started.replace("Z", "+00:00"))).total_seconds()
             job["eta_seconds"] = round(elapsed / done * (total - done))
+    _add_step_results(running)
+
+
+# Plugin steps of an import, with the metadata each successful result saves.
+_IMPORT_STEPS = (("CTF", "CTF Data"), ("MotionCor", "MotionCor Meta Data"))
+
+
+def import_step_results(db, job_id: str) -> list:
+    """Per plugin step of an import (CTF, MotionCor): how many images it
+    applies to, how many results came back, how many failed, and the most
+    common failure reason. Counted per step, from the saved results and the
+    failures recorded on the job."""
+    import uuid
+    from collections import Counter
+
+    from sqlalchemy import text
+
+    from models.sqlalchemy_models import ImageJob
+
+    params = {"job": uuid.UUID(job_id).bytes}
+    totals = db.execute(text(
+        "SELECT SUM(t.frame_name IS NOT NULL AND t.frame_name <> ''),"
+        " SUM(i.pixel_size IS NOT NULL AND i.pixel_size * COALESCE(i.binning_x, 1) * 1e10 <= 5)"
+        " FROM image_job_task t JOIN image i ON i.oid = t.image_id WHERE t.job_id = :job"),
+        params).one()
+    ok = dict(db.execute(text(
+        "SELECT m.name, COUNT(DISTINCT m.image_id) FROM image_meta_data m"
+        " JOIN image_job_task t ON t.image_id = m.image_id"
+        " WHERE t.job_id = :job AND m.name IN ('CTF Data', 'MotionCor Meta Data') GROUP BY m.name"),
+        params).all())
+    job = db.query(ImageJob).filter(ImageJob.oid == uuid.UUID(job_id)).first()
+    failures = ((job.processed_json or {}).get("failed_tasks") or {}) if job else {}
+    by_step = Counter((f.get("step") or "").lower() for f in failures.values())
+    steps = []
+    for (step, meta_name), total in zip(_IMPORT_STEPS, (totals[1], totals[0])):
+        failed = by_step.get(step.lower(), 0)
+        if not total and not failed:
+            continue
+        reasons = Counter(f.get("reason") for f in failures.values()
+                          if (f.get("step") or "").lower() == step.lower())
+        steps.append({"step": step, "total": int(total or 0), "ok": int(ok.get(meta_name, 0)),
+                      "failed": failed,
+                      "reason": reasons.most_common(1)[0][0] if reasons else None})
+    return steps
+
+
+def _add_step_results(running: dict) -> None:
+    """Per-step results for each running import (see import_step_results),
+    so a step failing for every image shows up while the import runs."""
+    from database import session_local
+
+    imports = [job_id for job_id, job in running.items() if "Import:" in (job.get("name") or "")]
+    if not imports:
+        return
+    with session_local() as db:
+        for job_id in imports:
+            running[job_id]["steps"] = import_step_results(db, job_id)
 
 
 @jobs_router.get("/jobs/{job_id}", summary="Get plugin job detail")

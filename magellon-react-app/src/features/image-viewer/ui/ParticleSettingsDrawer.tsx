@@ -1,9 +1,9 @@
 import React, { useCallback, useMemo, useState } from 'react';
 import {
     Box,
+    Button,
     Typography,
     CircularProgress,
-    Chip,
     Alert,
     LinearProgress,
     IconButton,
@@ -21,8 +21,6 @@ import { useDispatchProgress } from '../model/useDispatchProgress.ts';
 import { useDrawerRunState } from '../model/useDrawerRunState.ts';
 import { usePickerPreview } from '../model/usePickerPreview.ts';
 import { BackendSelector } from './particle-settings/BackendSelector.tsx';
-import { ConfigureActions } from './particle-settings/ConfigureActions.tsx';
-import { PreviewActions } from './particle-settings/PreviewActions.tsx';
 import { ResultsActions } from './particle-settings/ResultsActions.tsx';
 import { DispatchStatus } from './particle-settings/DispatchStatus.tsx';
 import { ValidationErrorsAlert } from './particle-settings/ValidationErrorsAlert.tsx';
@@ -53,6 +51,7 @@ export const ParticleSettingsPanel: React.FC<ParticleSettingsDrawerProps> = ({
     ippName,
     currentParticleCount,
     currentParticles = [],
+    externalAction,
 }) => {
     const theme = useTheme();
     const [runtimeError, setRuntimeError] = useState<string | null>(null);
@@ -172,7 +171,7 @@ export const ParticleSettingsPanel: React.FC<ParticleSettingsDrawerProps> = ({
     const handleAccept = () => {
         clearPreview();
         clearScoreMap();
-        onAcceptParticles();
+        onAcceptParticles(selectedBackend);
         setDrawerState('configure');
     };
 
@@ -182,6 +181,14 @@ export const ParticleSettingsPanel: React.FC<ParticleSettingsDrawerProps> = ({
         onDiscardParticles();
         setDrawerState('configure');
     };
+
+    // Save / Discard pressed in the banner above the image.
+    const lastAction = React.useRef<number | null>(null);
+    React.useEffect(() => {
+        if (!externalAction || externalAction.nonce === lastAction.current) return;
+        lastAction.current = externalAction.nonce;
+        if (externalAction.kind === 'accept') handleAccept(); else handleDiscard();
+    }, [externalAction]); // eslint-disable-line react-hooks/exhaustive-deps
 
     if (!open) return null;
 
@@ -194,9 +201,10 @@ export const ParticleSettingsPanel: React.FC<ParticleSettingsDrawerProps> = ({
                 backgroundColor: alpha(theme.palette.primary.main, 0.03),
                 flexShrink: 0,
             }}>
-                {/* Title row */}
+                {/* Title row: only while something is running */}
+                {drawerState !== 'configure' && drawerState !== 'preview' && (
                 <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 1 }}>
-                    {(drawerState === 'preview' || drawerState === 'results') && (
+                    {drawerState === 'results' && (
                         <IconButton size="small" onClick={handleDiscard} sx={{ mr: 0.5 }}>
                             <BackIcon fontSize="small" />
                         </IconButton>
@@ -216,12 +224,13 @@ export const ParticleSettingsPanel: React.FC<ParticleSettingsDrawerProps> = ({
                             results: 'Results',
                         }[drawerState]}
                     </Typography>
-                    {schema && drawerState === 'configure' && (
-                        <Chip label={selectedBackend} size="small" variant="outlined" sx={{ fontSize: '0.6rem', height: 20 }} />
-                    )}
                 </Box>
+                )}
 
                 {/* Backend selector — shown in configure state */}
+                {drawerState === 'configure' && (
+                    <Typography variant="overline" sx={{ color: 'text.secondary', lineHeight: 1.6, display: 'block' }}>Picker</Typography>
+                )}
                 {drawerState === 'configure' && (
                     <BackendSelector
                         backends={backends}
@@ -234,38 +243,18 @@ export const ParticleSettingsPanel: React.FC<ParticleSettingsDrawerProps> = ({
                     />
                 )}
 
-                {/* CONFIGURE: Preview + Run + Run Batch */}
-                {drawerState === 'configure' && (
-                    <ConfigureActions
-                        canPreview={canPreview}
-                        backendEnabled={backendEnabled}
-                        isTopazBackend={isTopazBackend}
-                        training={training}
-                        manualTrainingCount={manualTrainingParticles.length}
-                        trainedModel={trainedModel}
-                        isValid={isValid}
-                        validationErrorCount={validationErrors.length}
-                        onToggleErrors={() => setShowErrors(!showErrors)}
-                        onPreview={handlePreview}
-                        onTrainSession={handleTrainSession}
-                        onRun={handleRun}
-                        onRunBatch={onRunBatch ? () => {
-                            if (!isValid) { setShowErrors(true); return; }
-                            setShowErrors(false);
-                            onRunBatch(selectedBackend);
-                        } : undefined}
-                    />
+                {drawerState === 'configure' && !canPreview && (
+                    <Alert severity={backendEnabled ? 'info' : 'warning'} sx={{ mt: 1, py: 0, '& .MuiAlert-message': { fontSize: '0.72rem' } }}>
+                        {backendEnabled ? 'This picker has no preview: it saves its picks when it finishes.' : 'This picker is turned off in the Plugin Registry.'}
+                    </Alert>
                 )}
-
-                {/* PREVIEW: pick count + actions */}
                 {drawerState === 'preview' && (
-                    <PreviewActions
-                        previewCount={previewCount}
-                        retuning={retuning}
-                        onDiscard={handleDiscard}
-                        onRun={handleRun}
-                        onAccept={handleAccept}
-                    />
+                    <Typography variant="body2" sx={{ fontWeight: 600 }} data-testid="preview-count">
+                        {retuning ? 'Updating…' : `${previewCount} picks in the preview`}
+                        <Typography component="span" variant="caption" sx={{ display: 'block', color: 'text.secondary', fontWeight: 400 }}>
+                            Save or Discard above the image.
+                        </Typography>
+                    </Typography>
                 )}
 
                 {/* RUNNING — indeterminate: the sync endpoint doesn't stream
@@ -376,6 +365,8 @@ export const ParticleSettingsPanel: React.FC<ParticleSettingsDrawerProps> = ({
                         values={pickerParams}
                         onChange={handleRetune}
                         onBrowseFile={handleBrowseFile}
+                        onOtherChange={onPickerParamsChange}
+                        onPreviewAgain={handlePreview}
                     />
                 )}
 
@@ -421,6 +412,24 @@ export const ParticleSettingsPanel: React.FC<ParticleSettingsDrawerProps> = ({
                     </Box>
                 )}
             </Box>
+
+            {/* ============ FOOTER: the main actions ============ */}
+            {drawerState === 'configure' && schema && (
+                <Box sx={{ flexShrink: 0, p: 1.5, display: 'flex', flexDirection: 'column', gap: 1, borderTop: `1px solid ${theme.palette.divider}`, bgcolor: 'background.paper' }}>
+                    {canPreview ? (
+                        <Button variant="contained" fullWidth onClick={handlePreview} data-testid="preview-button">Preview</Button>
+                    ) : (
+                        <Button variant="contained" fullWidth onClick={handleRun} disabled={!backendEnabled}>Run on this image</Button>
+                    )}
+                    {onRunBatch && (
+                        <Button variant="outlined" fullWidth disabled={!backendEnabled} onClick={() => {
+                            if (!isValid) { setShowErrors(true); return; }
+                            setShowErrors(false);
+                            onRunBatch(selectedBackend);
+                        }}>Run on all images</Button>
+                    )}
+                </Box>
+            )}
 
             {/* GPFS browser dialog — opens when SchemaForm's file_path /
                 file_path_list widgets request a browse. Templates path

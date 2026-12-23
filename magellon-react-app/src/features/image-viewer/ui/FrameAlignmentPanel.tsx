@@ -4,12 +4,16 @@ import {
     Skeleton,
     Stack,
 } from "@mui/material";
+import { RunCommand } from "./RunCommand.tsx";
 
 export interface FrameAlignmentPanelProps {
     faoOneUrl: string | null;
     isFaoOneLoading: boolean;
     faoTwoUrl: string | null;
     isFaoTwoLoading: boolean;
+    command: string | null;
+    isCommandLoading: boolean;
+    isCommandError: boolean;
     imageStyle: React.CSSProperties;
     isMobile: boolean;
 }
@@ -19,6 +23,9 @@ export const FrameAlignmentPanel: React.FC<FrameAlignmentPanelProps> = ({
     isFaoOneLoading,
     faoTwoUrl,
     isFaoTwoLoading,
+    command,
+    isCommandLoading,
+    isCommandError,
     imageStyle,
     isMobile,
 }) => {
@@ -26,6 +33,13 @@ export const FrameAlignmentPanel: React.FC<FrameAlignmentPanelProps> = ({
         <Stack spacing={2} sx={{
             alignItems: "center"
         }}>
+            <RunCommand
+                title="MotionCor command"
+                command={command}
+                isLoading={isCommandLoading}
+                isError={isCommandError}
+                sx={{ maxWidth: isMobile ? "100%" : 900 }}
+            />
             {isFaoOneLoading ? (
                 <Skeleton variant="rectangular" width={isMobile ? 300 : 900} height={400} />
             ) : faoOneUrl ? (

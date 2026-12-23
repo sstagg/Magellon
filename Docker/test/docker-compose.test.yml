@@ -1,0 +1,179 @@
+# Magellon TEST copy — layered on top of the live compose files.
+#
+# Runs next to the live stack on the same server and the same GPUs, but
+# shares nothing that could change live data:
+#   * own containers (names end in -test), own images (tag :test)
+#   * own MySQL (a copy of the live database), RabbitMQ, NATS, Dragonfly
+#   * own network (172.16.239.0/24) — test services can only reach test services
+#   * writes go to MAGELLON_HOME_PATH / MAGELLON_JOBS_PATH from test.env
+#   * live session folders are visible read-only at /magellon-live
+#   * no Docker socket, no proxy (Caddy), no Grafana/Prometheus
+#   * GPU work only on GPU 3, and it yields to live (gpu-guard.sh);
+#     CPU/memory caps on every test container
+#   * only the web page (127.0.0.1:18080) and API (127.0.0.1:18000) are
+#     published, on localhost — reach them through an SSH tunnel.
+#
+# Do not run this file by hand: use Docker/test/deploy-test.sh.
+
+x-test-volumes: &test-volumes !override
+  - ${MAGELLON_HOME_PATH}:/magellon
+  - ${MAGELLON_LIVE_HOME_PATH}:/magellon-live:ro
+  - ${MAGELLON_GPFS_PATH}:/gpfs:ro
+  - ${MAGELLON_JOBS_PATH}:/jobs
+
+x-test-network: &test-network !override
+  - magellon-network
+
+services:
+  mysql:
+    cpus: 4                 # cap: the live site shares this server
+    mem_limit: 8G
+    container_name: magellon-mysql-test
+    ports: !reset []
+    networks: *test-network
+
+  dragonfly:
+    container_name: magellon-dragonfly-test
+    ports: !reset []
+    networks: *test-network
+
+  nats:
+    cpus: 1                 # cap: the live site shares this server
+    mem_limit: 1G
+    container_name: magellon-nats-test
+    ports: !reset []
+    networks: *test-network
+
+  rabbitmq:
+    cpus: 1                 # cap: the live site shares this server
+    mem_limit: 2G
+    container_name: magellon-rabbitmq-test
+    ports: !reset []
+    networks: *test-network
+
+  backend:
+    cpus: 4                 # cap: the live site shares this server
+    mem_limit: 8G
+    image: magellon-core-image:test
+    container_name: magellon-core-test
+    ports: !override
+      - "127.0.0.1:18000:8000"
+    volumes: *test-volumes          # no Docker socket in the test copy
+    networks: *test-network
+    environment:
+      MAGELLON_INSTANCE: test
+      MAGELLON_LIVE_HOME_PATH: ${MAGELLON_LIVE_HOME_PATH}
+
+  import_worker:
+    cpus: 4                 # cap: the live site shares this server
+    mem_limit: 16G
+    image: magellon-core-image:test
+    container_name: magellon-import-worker-test
+    volumes: *test-volumes
+    networks: *test-network
+    environment:
+      MAGELLON_INSTANCE: test
+      MAGELLON_LIVE_HOME_PATH: ${MAGELLON_LIVE_HOME_PATH}
+
+  web:
+    cpus: 1                 # cap: the live site shares this server
+    mem_limit: 1G
+    image: magellon-react-app-image:test
+    container_name: magellon-web-test
+    ports: !override
+      - "127.0.0.1:18080:8080"
+    networks: *test-network
+
+  magellon_fft_plugin:
+    cpus: 2                 # cap: the live site shares this server
+    mem_limit: 4G
+    image: magellon_fft_plugin_image:test
+    container_name: magellon-fft-test
+    ports: !reset []
+    volumes: *test-volumes
+    networks: *test-network
+
+  magellon_ptolemy_plugin:
+    cpus: 2                 # cap: the live site shares this server
+    mem_limit: 8G
+    image: magellon_ptolemy_plugin_image:test
+    container_name: magellon-ptolemy-test
+    ports: !reset []
+    volumes: *test-volumes
+    networks: *test-network
+
+  magellon_topaz_plugin:
+    cpus: 8                 # cap: the live site shares this server
+    mem_limit: 32G
+    image: magellon_topaz_plugin_image:test
+    container_name: magellon-topaz-test
+    ports: !reset []
+    volumes: *test-volumes
+    networks: *test-network
+
+  magellon_stack_maker_plugin:
+    cpus: 4                 # cap: the live site shares this server
+    mem_limit: 16G
+    image: magellon_stack_maker_plugin_image:test
+    container_name: magellon-stack-maker-test
+    ports: !reset []
+    volumes: *test-volumes
+    networks: *test-network
+
+  magellon_can_classifier_plugin:
+    deploy: !override
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["3"]
+              capabilities: [gpu]
+    cpus: 4                 # cap: the live site shares this server
+    mem_limit: 16G
+    image: magellon_can_classifier_plugin_image:test
+    container_name: magellon-can-classifier-test
+    ports: !reset []
+    volumes: *test-volumes
+    networks: *test-network
+
+  magellon_template_picker_plugin:
+    cpus: 4                 # cap: the live site shares this server
+    mem_limit: 16G
+    image: magellon_template_picker_plugin_image:test
+    container_name: magellon-template-picker-test
+    ports: !reset []
+    volumes: *test-volumes
+    networks: *test-network
+
+  # One MotionCor worker, pinned to GPU 3, so test jobs rarely meet live ones.
+  magellon_motioncor_plugin_gpu0:
+    cpus: 4                 # cap: the live site shares this server
+    mem_limit: 64G          # an 8K movie with 75 frames needs more than 24 GB
+    image: magellon_motioncor_plugin_image:test
+    container_name: magellon-motioncor-test
+    ports: !reset []
+    volumes: *test-volumes
+    networks: *test-network
+    deploy: !override
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["3"]
+              capabilities: [gpu]
+
+  magellon_ctf_plugin_0:
+    cpus: 4                 # cap: the live site shares this server
+    mem_limit: 8G
+    image: magellon_ctf_plugin_image:test
+    container_name: magellon-ctf-test
+    ports: !reset []
+    volumes: *test-volumes
+    networks: *test-network
+
+networks:
+  magellon-network:
+    ipam: !override
+      driver: default
+      config:
+        - subnet: 172.16.239.0/24

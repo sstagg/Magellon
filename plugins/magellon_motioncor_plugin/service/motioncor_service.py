@@ -1,10 +1,11 @@
 import logging
 import os
+import re
 import subprocess
 import json
 import concurrent.futures
 from core.helper import push_info_to_debug_queue
-from utils import get_dw_file, save_gain_file,convertToMRC,is_mrc_file,getImageSize,validateInput,build_motioncor3_command,getFrameAlignment,getPatchFrameAlignment,createframealignImage,isFilePresent,createframealignCenterImage,getFilecontentsfromThread
+from utils import get_dw_file, get_dw_files, convertToMRC,is_mrc_file,getImageSize,validateInput,build_motioncor3_command,getFrameAlignment,getPatchFrameAlignment,createframealignImage,isFilePresent,createframealignCenterImage,getFilecontentsfromThread
 from datetime import datetime
 from core.settings import AppSettingsSingleton
 from magellon_sdk.models import MotionCorInput, OutputFile, TaskMessage, TaskResultMessage, DebugInfo, ImageMetaData
@@ -12,50 +13,60 @@ from magellon_sdk.models import MotionCorInput, OutputFile, TaskMessage, TaskRes
 logger = logging.getLogger(__name__)
 
 
-def _get_frame_count(file_path: str, extension: str) -> int:
-    """Return number of frames in the movie file."""
+
+def motioncor_errors(*outputs: str) -> str:
+    """MotionCor's own error report, on one line. It prints errors such as a
+    gain/frame size mismatch, skips the movie and still exits 0, so without
+    this the only symptom is a missing output file."""
+    found = []
+    for text in outputs:
+        for line in (text or "").splitlines():
+            raw = line.strip()
+            if not (raw.lower().startswith("error") or raw.startswith("......")
+                    or raw == "Motion correction skipped."):
+                continue
+            message = re.sub(r"^error:\s*", "", raw.lstrip(".").strip(), flags=re.I).rstrip(".")
+            if message and message not in found:
+                found.append(message)
+    return "; ".join(found)
+
+
+def add_to_run_log(log_path: str | None, text: str) -> None:
+    """Add to the movie's run log. A log that can't be written must never be
+    the reason a movie fails."""
+    if not log_path:
+        return
     try:
-        if extension in (".tif", ".tiff", ".eer"):
-            import tifffile
-            with tifffile.TiffFile(file_path) as tif:
-                return len(tif.pages)
-        elif extension == ".mrc":
-            import mrcfile
-            with mrcfile.open(file_path, permissive=True) as mrc:
-                return int(mrc.header.nz)
-    except Exception:
-        pass
-    return 1
+        with open(log_path, "a", errors="replace") as log:
+            log.write(text if text.endswith("\n") else text + "\n")
+    except OSError as e:
+        logger.warning("Could not write %s: %s", log_path, e)
 
 
-def _check_vram_for_movie(width: int, height: int, n_frames: int, ft_bin: float = 1.0) -> tuple[bool, str]:
-    """Return (ok, message). Estimates if available VRAM can handle this movie.
-
-    MotionCor Fourier-bins each frame to (width/ft_bin, height/ft_bin) before
-    patch tracking, so the raw full-resolution size overestimates the actual
-    working set by ft_bin**2 once binning is requested.
-    """
-    try:
-        result = subprocess.run(
-            ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=5,
+def run_and_log(command: str, log_path: str) -> tuple[int, str]:
+    """Run the command, writing each line it prints to the log as it appears,
+    so the log can be followed during the run and survives a crash. Returns
+    the exit code and the output. stdbuf stops the program holding its output
+    back until its buffer fills, which it does when not writing to a terminal."""
+    add_to_run_log(log_path, f"Command:\n{command}\n\nOutput:")
+    lines = []
+    with open(log_path, "a", buffering=1, errors="replace") as log:
+        process = subprocess.Popen(
+            f"stdbuf -oL -eL {command}",
+            cwd=os.getcwd(),
+            shell=True,
+            text=True,
+            errors="replace",
+            executable="/bin/bash",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
         )
-        if result.returncode != 0:
-            return True, ""  # can't check — let MC3 try
-        free_mib = int(result.stdout.strip().splitlines()[0])
-        ft_bin = ft_bin or 1.0
-        # Estimate: binned uint16 data + 4× for FFT buffers and patches
-        raw_gb = (width * height * n_frames * 2) / (ft_bin ** 2) / 1e9
-        required_mib = int(raw_gb * 4 * 1024)
-        if required_mib > free_mib:
-            return False, (
-                f"Movie {width}x{height}x{n_frames} frames (FtBin={ft_bin}) needs ~{required_mib} MiB VRAM "
-                f"but only {free_mib} MiB is free. "
-                "Use a GPU with more VRAM to process this dataset."
-            )
-    except Exception:
-        pass
-    return True, ""
+        for line in process.stdout:
+            log.write(line)
+            lines.append(line)
+        return_code = process.wait()
+        log.write(f"\nExit code: {return_code}\nFinished: {datetime.now().isoformat(timespec='seconds')}\n")
+    return return_code, "".join(lines).strip()
 
 
 def _container_path(path: str | None) -> str | None:
@@ -70,14 +81,44 @@ def _container_path(path: str | None) -> str | None:
     return os.path.normpath(normalized).replace("\\", "/")
 
 
-async def do_motioncor(params: TaskMessage)->TaskResultMessage:
-    
+def _cached_mrc_gain(gain_path: str) -> str:
+    """One MRC copy per gain file (named from its path, size and date) in
+    <jobs>/gain_cache, made once and shared by every movie."""
+    import hashlib
+    import uuid
+    stat = os.stat(gain_path)
+    key = hashlib.sha1(f"{os.path.realpath(gain_path)}|{stat.st_size}|{stat.st_mtime_ns}".encode()).hexdigest()[:16]
+    cache = os.path.join(AppSettingsSingleton.get_instance().JOBS_DIR, "gain_cache")
+    target = os.path.join(cache, f"{os.path.splitext(os.path.basename(gain_path))[0]}_{key}.mrc")
+    if is_mrc_file(target):
+        return target
+    work = os.path.join(cache, f".{uuid.uuid4().hex}")   # converted here, then moved in whole
+    os.makedirs(work, exist_ok=True)
     try:
-        
+        os.replace(convertToMRC(gain_path, work), target)
+    finally:
+        import shutil
+        shutil.rmtree(work, ignore_errors=True)
+    return target
+
+
+async def do_motioncor(params: TaskMessage)->TaskResultMessage:
+
+    log_path = None
+    try:
+
         d = DebugInfo()
         logger.info(f"Starting task {params.id} ")
         the_task_data = MotionCorInput.model_validate(params.data)
         print(the_task_data)
+        directory_path = os.path.join(AppSettingsSingleton.get_instance().JOBS_DIR, str(the_task_data.image_id))
+        os.makedirs(directory_path, exist_ok=True)
+        log_name = os.path.splitext(os.path.basename(the_task_data.image_name or str(the_task_data.image_id)))[0]
+        log_path = os.path.join(directory_path, f"{log_name}_motioncor.log")
+        with open(log_path, "w") as log:
+            log.write(f"Image: {the_task_data.image_name}\nTask: {params.id}\n"
+                      f"Movie: {the_task_data.inputFile}\nGain: {the_task_data.Gain}\n"
+                      f"Started: {datetime.now().isoformat(timespec='seconds')}\n\n")
         if not validateInput(the_task_data):
             raise Exception("Validation failed.")
         the_task_data.inputFile = _container_path(the_task_data.inputFile.strip())
@@ -91,11 +132,6 @@ async def do_motioncor(params: TaskMessage)->TaskResultMessage:
         input_file=the_task_data.inputFile
         file_extension = os.path.splitext(input_file)[1].lower()
         x_size,y_size=getImageSize(params.data["inputFile"],file_extension)
-        n_frames = _get_frame_count(input_file, file_extension)
-        vram_ok, vram_msg = _check_vram_for_movie(x_size, y_size, n_frames, the_task_data.FtBin)
-        if not vram_ok:
-            logger.error(f"VRAM pre-flight failed: {vram_msg}")
-            raise ValueError(vram_msg)
         file_map = {'.mrc': 'InMrc', '.tif': 'InTiff', '.eer': 'InEer'}
         if file_extension not in file_map:
             raise ValueError("Invalid file type. Must be .mrc, .tif, or .eer.")
@@ -118,9 +154,7 @@ async def do_motioncor(params: TaskMessage)->TaskResultMessage:
         d.line5 = the_task_data.inputFile
         d.line6 = the_task_data.image_path
         push_info_to_debug_queue(d)
-        directory_path = os.path.join(AppSettingsSingleton.get_instance().JOBS_DIR, str(the_task_data.image_id))
         print("directory path",directory_path)
-        os.makedirs(directory_path, exist_ok=True)
         host_file_path = os.path.join(
             AppSettingsSingleton.get_instance().HOST_JOBS_DIR,
             str(the_task_data.image_id),
@@ -132,48 +166,47 @@ async def do_motioncor(params: TaskMessage)->TaskResultMessage:
         params.data["OutMrc"] = the_task_data.OutMrc
         the_task_data.LogDir = directory_path
         if not is_mrc_file(the_task_data.Gain):
-            the_task_data.Gain=convertToMRC(the_task_data.Gain,directory_path)
-            save_gain_file(the_task_data.Gain,directory_path)
+            # Imports send an MRC gain already; anything else is converted once
+            # per gain file and reused, not again for every movie.
+            the_task_data.Gain = _cached_mrc_gain(the_task_data.Gain)
         command = build_motioncor3_command(the_task_data)
         logger.info("Command: %s", command)
-        process = subprocess.run(
-            os.path.join(os.getcwd(),command),
-            cwd=os.getcwd(),
-            shell=True,
-            text=True,
-            check=False,
-            executable="/bin/bash",
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        output = process.stdout.strip()
-        error_output = process.stderr.strip()
-        return_code = process.returncode
+        return_code, output = run_and_log(os.path.join(os.getcwd(),command), log_path)
+        mc_errors = motioncor_errors(output)
         print(output)
-        print(error_output)
+        run_log = OutputFile(name="motioncorRunLog", path=log_path, required=False)
         if return_code != 0:
-            logger.error(f"MotionCor3 error: {process.stderr.strip()}")
+            logger.error(f"MotionCor3 error: {output[-2000:]}")
             from magellon_sdk.models import TaskStatus, FAILED
             return TaskResultMessage(
                 worker_instance_id=params.worker_instance_id, task_id=params.id,
                 job_id=params.job_id, image_id=params.data["image_id"],
                 image_path=params.data["image_path"], session_name=params.session_name,
-                code=500, message="MotionCor3 execution failed", description=process.stderr.strip(),
+                code=500, message="MotionCor3 execution failed", description=mc_errors or output[-2000:],
                 status=FAILED, type=params.type, created_date=datetime.now(),
-                started_on=params.start_on, ended_on=datetime.now(), meta_data=[], output_files=[]
+                started_on=params.start_on, ended_on=datetime.now(), meta_data=[], output_files=[run_log]
             )
-        output_files=[]
+        output_files=[run_log]
         meta_data=[]
         output_data={}
         print(directory_path)
         
-        # Search for _DW.mrc first, if not found try _DWS.mrc
-        dw_file = get_dw_file(directory_path)
-        
-        if dw_file:
+        # With a dose per frame, MotionCor writes both _DW.mrc (all frames) and
+        # _DWS.mrc (frames in -SumRange). Keep both; _DW is the main result the
+        # images are made from. Without a dose there is no dose weighting, and
+        # the plain aligned sum (OutMrc) is the result.
+        dw_path, dws_path = get_dw_files(directory_path)
+        dw_file = dw_path or dws_path
+        if not dw_file and not the_task_data.FmDose and os.path.isfile(the_task_data.OutMrc):
+            dw_file = the_task_data.OutMrc
+            output_files.append(OutputFile(name="outputMrc", path=dw_file, required=True))
+        elif dw_file:
             output_files.append(OutputFile(name="outputDWMrc", path=dw_file, required=True))
+            if dw_path and dws_path:
+                output_files.append(OutputFile(name="outputDWSMrc", path=dws_path, required=False))
         else:
-            raise Exception("output_DW or output_DWS output file not found")
+            raise Exception(f"MotionCor failed: {mc_errors}" if mc_errors
+                            else "output_DW or output_DWS output file not found")
         
         with concurrent.futures.ThreadPoolExecutor() as executor:
 
@@ -243,6 +276,7 @@ async def do_motioncor(params: TaskMessage)->TaskResultMessage:
             )
     except Exception as e:
         logger.error(f"An error occurred in Motioncor processing: {str(e)}")
+        add_to_run_log(log_path, f"\nFailed: {e}")
         from magellon_sdk.models import FAILED
         return TaskResultMessage(
             worker_instance_id=params.worker_instance_id,
@@ -260,5 +294,6 @@ async def do_motioncor(params: TaskMessage)->TaskResultMessage:
             started_on=params.start_on,
             ended_on=datetime.now(),
             meta_data=[],
-            output_files=[]
+            output_files=[OutputFile(name="motioncorRunLog", path=log_path, required=False)]
+            if log_path and os.path.exists(log_path) else []
         )

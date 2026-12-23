@@ -41,9 +41,6 @@ export const ParticleHelpDialog: React.FC<ParticleHelpDialogProps> = ({
                         <ListItemText primary="1–6" secondary="Select tools (Add, Remove, Select, Move, Box, Brush)" />
                     </ListItem>
                     <ListItem>
-                        <ListItemText primary="L" secondary="Lasso select — drag to draw a freehand selection polygon" />
-                    </ListItem>
-                    <ListItem>
                         <ListItemText primary="S" secondary="SAM2 click-pick — click a particle to segment it with Segment Anything Model 2" />
                     </ListItem>
                     <ListItem>
@@ -56,16 +53,7 @@ export const ParticleHelpDialog: React.FC<ParticleHelpDialogProps> = ({
                         <ListItemText primary="Ctrl+A / Cmd+A" secondary="Select all particles" />
                     </ListItem>
                     <ListItem>
-                        <ListItemText primary="Ctrl+C / Cmd+C" secondary="Copy selected particles" />
-                    </ListItem>
-                    <ListItem>
-                        <ListItemText primary="Ctrl+V / Cmd+V" secondary="Paste particles" />
-                    </ListItem>
-                    <ListItem>
                         <ListItemText primary="Delete" secondary="Delete selected particles" />
-                    </ListItem>
-                    <ListItem>
-                        <ListItemText primary="G" secondary="Toggle grid" />
                     </ListItem>
                     <ListItem>
                         <ListItemText primary="H" secondary="Show this help" />

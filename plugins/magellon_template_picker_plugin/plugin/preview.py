@@ -171,6 +171,7 @@ def run_retune(
         _merge_particles,
         _remove_border_particles,
     )
+    from plugin.compute import _scale_particle_to_original
 
     preview = _previews.get(preview_id)
     if preview is None:

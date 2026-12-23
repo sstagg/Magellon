@@ -35,8 +35,8 @@ from statistics import median
 from typing import Any, Dict, List, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from sqlalchemy.orm import Session
 
 from config import ORIGINAL_IMAGES_SUB_URL, app_settings
@@ -82,10 +82,11 @@ _PLUGIN_ID = "particle-picking/template-picker"
 _CATEGORY = "particle_picking"
 
 
-def _confidence_from_score(score: float) -> float:
-    if not math.isfinite(score):
-        return 0.0
-    return max(0.0, min(score, 1.0))
+def _confidence_from_score(score: float, is_topaz: bool = False) -> float:
+    """0..1 for display. Topaz scores are log-likelihoods: a sigmoid, as the
+    picking page uses for previews; correlation scores are clamped."""
+    from services.task_output_processor import _confidence_from_score as confidence
+    return confidence(score, is_log_likelihood=is_topaz)
 
 
 def _point_from_raw_pick(
@@ -93,6 +94,7 @@ def _point_from_raw_pick(
     idx: int,
     now_ts: int,
     threshold: float,
+    is_topaz: bool = False,
 ) -> Dict[str, Any]:
     score = float(p.get("score", 0.0))
     center = p.get("center")
@@ -105,15 +107,31 @@ def _point_from_raw_pick(
         "y": y,
         "id": f"auto-{now_ts}-{idx}",
         "type": "auto",
-        "confidence": _confidence_from_score(score),
+        "confidence": _confidence_from_score(score, is_topaz),
         "score": score,
         "class": "1" if score >= threshold else "4",
         "timestamp": now_ts,
     }
     radius = p.get("radius")
-    if isinstance(radius, (int, float)) and radius > 0:
+    # Topaz's radius is its pick spacing, not the particle size: leave it out
+    # so the page draws the particle size the user set.
+    if not is_topaz and isinstance(radius, (int, float)) and radius > 0:
         point["radius"] = float(radius)
     return point
+
+
+def _for_display(particles, threshold: float, is_topaz: bool):
+    """Add what the page shows for each pick: its confidence (0..1) and class
+    (Good at or above the threshold, else Uncertain). Computed here, as when
+    picks are saved, so the page only draws them. Topaz's radius is its pick
+    spacing, not the particle size, so it's left out."""
+    for p in particles:
+        score = float(p.get("score", 0.0))
+        p["confidence"] = _confidence_from_score(score, is_topaz)
+        p["class"] = "1" if score >= threshold else "4"
+        if is_topaz:
+            p.pop("radius", None)
+    return particles
 
 
 # ---------------------------------------------------------------------------
@@ -274,6 +292,13 @@ def _preview_payload(req: PreviewRequest, is_topaz: bool) -> Dict[str, Any]:
         return {"image_path": image_path, **extras}
     # template-picker: re-validate against the strict input model so a
     # bad body still 422s even though this endpoint's signature is loose.
+    # Settings of another method (Topaz's model/scale/radius stay in the
+    # form after switching) are dropped first, as batch picking does.
+    known = set(TemplatePickerInput.model_fields)
+    dropped = sorted(set(extras) - known)
+    if dropped:
+        logger.info("preview: ignoring settings the template picker doesn't use: %s", dropped)
+    extras = {k: v for k, v in extras.items() if k in known}
     tp = TemplatePickerInput.model_validate({"image_path": image_path, **extras})
     return _plugin_payload(tp)
 
@@ -302,6 +327,8 @@ async def template_pick_preview(req: PreviewRequest) -> PreviewResult:
         )
     except (BackendNotLive, CapabilityMissing, PluginCallFailed) as exc:
         raise _http_from_dispatch_error(exc)
+    threshold = float((req.model_extra or {}).get("threshold", -3.0 if is_topaz else 0.4))
+    _for_display(body.get("particles") or [], threshold, is_topaz)
     return PreviewResult.model_validate(body)
 
 
@@ -327,6 +354,7 @@ async def template_pick_retune(
         )
     except (BackendNotLive, CapabilityMissing, PluginCallFailed) as exc:
         raise _http_from_dispatch_error(exc)
+    _for_display(body.get("particles") or [], params.threshold, bool(backend and "topaz" in backend.lower()))
     return RetuneResult.model_validate(body)
 
 
@@ -941,10 +969,7 @@ async def train_topaz_session_model(
         except (BackendNotLive, CapabilityMissing, PluginCallFailed) as exc:
             raise _http_from_dispatch_error(exc)
 
-    radius_px = int(engine_opts["radius"]) * int(engine_opts["scale"])
-    for p in particles:
-        if not isinstance(p.get("radius"), (int, float)) or float(p.get("radius", 0)) <= 0:
-            p["radius"] = radius_px
+    _for_display(particles, float(engine_opts["threshold"]), True)
 
     model_id = f"topaz-session-{datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:8]}"
     model_dir = _topaz_session_model_dir(req.session_name)
@@ -1095,6 +1120,15 @@ class RunAndSaveRequest(BaseModel):
     ipp_name: str = Field(default="Auto-pick", description="ImageMetaData.name for the saved record")
     picker_params: TemplatePickerInput
 
+    @field_validator("picker_params", mode="before")
+    @classmethod
+    def _drop_other_methods_settings(cls, value):
+        # Topaz's model/scale/radius stay in the form after switching to the
+        # template picker; drop them as preview and batch picking do.
+        if isinstance(value, dict):
+            return {k: v for k, v in value.items() if k in TemplatePickerInput.model_fields}
+        return value
+
 
 class RunAndSaveResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -1200,8 +1234,12 @@ async def template_pick_batch(
             "num_images": len(req.images),
             "ipp_name": req.ipp_name,
             "picker_params": req.picker_params,
+            "backend": req.backend,          # so the run can be repeated
+            "image_ids": [e.oid for e in req.images],
         },
-        image_ids=[e.oid for e in req.images],
+        # No per-image task rows: the batch runs the images itself and keeps
+        # each one's outcome in the result. Task rows would wait for reports
+        # that never come, leaving the job "running" (and later "never started").
         user_id=str(user_id),
     )
     job_id = envelope["job_id"]
@@ -1482,7 +1520,7 @@ async def _run_batch_job(
                     raw_particles = _load_particles_from_plugin_output(body)
                     now_ts = int(datetime.now().timestamp() * 1000)
                     points = [
-                        _point_from_raw_pick(p, idx, now_ts, threshold)
+                        _point_from_raw_pick(p, idx, now_ts, threshold, is_topaz)
                         for idx, p in enumerate(raw_particles)
                     ]
 
@@ -1523,9 +1561,14 @@ async def _run_batch_job(
         result = BatchPickResult(
             total=total, succeeded=succeeded, failed=failed, items=items,
         )
-        completed = job_manager.complete_job(
-            job_id, result=result.model_dump(), num_items=succeeded,
-        )
+        if total and succeeded == 0:
+            reasons = sorted({item.error for item in items if item.error})
+            completed = job_manager.fail_job(
+                job_id, error=f"All {total} images failed: " + "; ".join(reasons)[:500])
+        else:
+            completed = job_manager.complete_job(
+                job_id, result=result.model_dump(), num_items=succeeded,
+            )
         await emit_job_update(sid, completed)
         await emit_log(
             'info', 'batch-picking',
@@ -1713,7 +1756,7 @@ async def sam2_click_pick(req: Sam2ClickRequest) -> Sam2ClickResult:
                 "/click-pick",
                 body=body,
                 target_backend=_SAM2_BACKEND_ID,
-                timeout_seconds=30.0,
+                timeout_seconds=3600.0,
             ),
         )
     except (BackendNotLive, CapabilityMissing, PluginCallFailed) as exc:
@@ -1722,3 +1765,25 @@ async def sam2_click_pick(req: Sam2ClickRequest) -> Sam2ClickResult:
 
 
 __all__ = ["particle_picking_router"]
+
+
+# ---------------------------------------------------------------------------
+# Plugin test bench: starting values and pixel sizes (services/test_bench_presets.py)
+# ---------------------------------------------------------------------------
+
+@particle_picking_router.get("/test-bench/defaults")
+async def test_bench_defaults(plugin_id: str, user_id: UUID = Depends(get_current_user_id)):
+    """Starting values for a plugin's test form ({} when there are none)."""
+    from services.test_bench_presets import defaults_for
+    return defaults_for(plugin_id)
+
+
+@particle_picking_router.get("/test-bench/pixel-size")
+async def test_bench_pixel_size(kind: str = Query(..., pattern="^(image|template)$"),
+                                paths: List[str] = Query(...), user_id: UUID = Depends(get_current_user_id)):
+    """Å per pixel of a chosen test image, or of the chosen templates (null when unknown)."""
+    from core.paths import from_canonical_gpfs_path
+    from services.test_bench_presets import image_pixel_size, template_pixel_size
+    local = [from_canonical_gpfs_path(p) for p in paths]
+    size = image_pixel_size(local[0]) if kind == "image" else template_pixel_size(local)
+    return {"pixel_size": size}

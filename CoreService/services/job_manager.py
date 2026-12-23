@@ -297,7 +297,7 @@ class JobManager:
         start time and progress) or finished (that reopened completed imports,
         which a later restart then failed as orphans)."""
         with session_local() as db:
-            job = self._get_or_404(db, job_id)
+            job = self._get_or_404(db, job_id, lock=True)
             if job.status_id not in (None, STATUS_QUEUED):
                 return _envelope(job)
             job.status_id = STATUS_RUNNING
@@ -313,7 +313,7 @@ class JobManager:
     def update_progress(self, job_id: str, *, progress: int,
                         num_items: Optional[int] = None) -> Dict[str, Any]:
         with session_local() as db:
-            job = self._get_or_404(db, job_id)
+            job = self._get_or_404(db, job_id, lock=True)
             processed = dict(job.processed_json or {})
             processed["progress"] = progress
             if num_items is not None:
@@ -326,7 +326,7 @@ class JobManager:
     def complete_job(self, job_id: str, *, result: Any,
                      num_items: int = 0) -> Dict[str, Any]:
         with session_local() as db:
-            job = self._get_or_404(db, job_id)
+            job = self._get_or_404(db, job_id, lock=True)
             processed = dict(job.processed_json or {})
             # Importers call this once they have dispatched everything, while
             # CTF / MotionCor tasks are still running. Keep the result, leave
@@ -361,7 +361,7 @@ class JobManager:
 
     def fail_job(self, job_id: str, *, error: str) -> Dict[str, Any]:
         with session_local() as db:
-            job = self._get_or_404(db, job_id)
+            job = self._get_or_404(db, job_id, lock=True)
             job.status_id = STATUS_FAILED
             job.end_date = datetime.utcnow()
             processed = dict(job.processed_json or {})
@@ -381,7 +381,7 @@ class JobManager:
         with session_local() as db:
             task = db.query(ImageJobTask).filter(
                 ImageJobTask.oid == uuid.UUID(task_id)
-            ).first()
+            ).with_for_update().populate_existing().first()
             if task is None or (task.status_id or 0) >= STATUS_RUNNING:
                 return False
             task.status_id = STATUS_RUNNING
@@ -389,14 +389,19 @@ class JobManager:
             return True
 
     def mark_task_completed(self, task_id: str, *, result: Any = None) -> bool:
-        """Flip a task row to COMPLETED and stash result in processed_json."""
+        """Flip a task row to COMPLETED and stash result in processed_json.
+
+        A task that tracks its plugin steps (``pending_steps``, import
+        tasks) keeps its status: it is finished only when every step has
+        reported (record_task_finished), not on one step's event."""
         with session_local() as db:
             task = db.query(ImageJobTask).filter(
                 ImageJobTask.oid == uuid.UUID(task_id)
-            ).first()
+            ).with_for_update().populate_existing().first()
             if task is None:
                 return False
-            task.status_id = STATUS_COMPLETED
+            if "pending_steps" not in (task.processed_json or {}):
+                task.status_id = STATUS_COMPLETED
             if result is not None:
                 processed = dict(task.processed_json or {})
                 processed["result"] = result
@@ -408,10 +413,11 @@ class JobManager:
         with session_local() as db:
             task = db.query(ImageJobTask).filter(
                 ImageJobTask.oid == uuid.UUID(task_id)
-            ).first()
+            ).with_for_update().populate_existing().first()
             if task is None:
                 return False
-            task.status_id = STATUS_FAILED
+            if "pending_steps" not in (task.processed_json or {}):  # see mark_task_completed
+                task.status_id = STATUS_FAILED
             processed = dict(task.processed_json or {})
             processed["error"] = error
             task.processed_json = processed
@@ -446,6 +452,7 @@ class JobManager:
     def record_task_finished(
         self, job_id: str, task_id: str, *, failed: bool = False,
         step: Optional[str] = None, reason: Optional[str] = None,
+        db: Optional[Session] = None,
     ) -> Dict[str, Any]:
         """Record that a task finished — successfully or not — and settle the
         job once every task has.
@@ -461,28 +468,94 @@ class JobManager:
         and the result processor) may report the same task: a later failure
         report overrides an earlier success, never the other way round.
         Returns ``{completed, expected, failed, progress_pct, settled}``.
+
+        With ``db`` the update joins the caller's transaction (the caller
+        commits), so a result and its effect on the job commit together.
         """
-        with session_local() as db:
-            job = self._get_or_404(db, job_id, lock=True)
-            processed = dict(job.processed_json or {})
-            completed = list(processed.get("completed_tasks") or [])
-            if task_id not in completed:
-                completed.append(task_id)
-            failures = dict(processed.get("failed_tasks") or {})
-            if failed:
-                failures[task_id] = {"step": step or "task", "reason": (reason or "task failed")[:500]}
-            processed["completed_tasks"] = completed
-            processed["failed_tasks"] = failures
-            expected = self._expected_tasks(db, job, processed)
-            processed["progress"] = int(round(100 * len(completed) / expected)) if expected else 0
-            settled = self._settle(db, job, processed)
-            db.commit()
+        if db is not None:
+            return self._record_task_finished(db, job_id, task_id, failed=failed, step=step, reason=reason)
+        with session_local() as own:
+            outcome = self._record_task_finished(own, job_id, task_id, failed=failed, step=step, reason=reason)
+            own.commit()
+        return outcome
+
+    def _record_task_finished(
+        self, db: Session, job_id: str, task_id: str, *, failed: bool,
+        step: Optional[str], reason: Optional[str],
+    ) -> Dict[str, Any]:
+        job = self._get_or_404(db, job_id, lock=True)
+        processed = dict(job.processed_json or {})
+        completed = list(processed.get("completed_tasks") or [])
+        failures = dict(processed.get("failed_tasks") or {})
+        if failed:
+            failures[task_id] = {"step": step or "task", "reason": (reason or "task failed")[:500]}
+        elif step and str(failures.get(task_id, {}).get("reason", "")).startswith("No result came back from"):
+            # The step was given up on as lost, but its result came after all.
+            del failures[task_id]
+        # A task with several plugin steps (CTF and MotionCor) is
+        # finished only when all of them have reported.
+        if self._tick_task_step(db, task_id, step, task_failed=task_id in failures) and task_id not in completed:
+            completed.append(task_id)
+        processed["completed_tasks"] = completed
+        processed["failed_tasks"] = failures
+        expected = self._expected_tasks(db, job, processed)
+        processed["progress"] = int(round(100 * len(completed) / expected)) if expected else 0
+        settled = self._settle(db, job, processed)
         if settled:
             self._clear_cancel(job_id)
         return {
             "completed": len(completed), "expected": expected, "failed": len(failures),
             "progress_pct": processed["progress"], "settled": settled,
         }
+
+    @staticmethod
+    def _tick_task_step(db: Session, task_id: str, step: Optional[str], *, task_failed: bool) -> bool:
+        """Tick ``step`` off the task's pending plugin steps; True once none
+        are left (or the task never listed any). The task row's status
+        follows: running while steps are pending, then completed or failed."""
+        try:
+            task = (db.query(ImageJobTask).filter(ImageJobTask.oid == uuid.UUID(str(task_id)))
+                    .with_for_update().populate_existing().first()) if task_id else None
+        except ValueError:
+            task = None
+        pending = ((task.processed_json or {}).get("pending_steps") if task is not None else None)
+        if pending is None:
+            return True
+        key = (step or "").lower()
+        # A report that doesn't name its step can't tick one off; the
+        # result processor's report for the same result does.
+        pending = [s for s in pending if s != key]
+        task.processed_json = {**(task.processed_json or {}), "pending_steps": pending}
+        task.status_id = STATUS_RUNNING if pending else (STATUS_FAILED if task_failed else STATUS_COMPLETED)
+        return not pending
+
+    def expect_task_steps(self, task_id: str, steps) -> None:
+        """Before an importer sends an image to its plugins: the steps whose
+        results its task waits for (e.g. ["ctf", "motioncor"])."""
+        with session_local() as db:
+            task = db.query(ImageJobTask).filter(ImageJobTask.oid == uuid.UUID(str(task_id))).first()
+            if task is not None:
+                task.processed_json = {**(task.processed_json or {}), "pending_steps": [s.lower() for s in steps]}
+                db.commit()
+
+    def skip_task_steps(self, job_id: str, task_id: str, steps) -> None:
+        """Steps that weren't sent after all (skipped, or couldn't start):
+        nothing will report them, so tick them off now."""
+        for step in steps:
+            self.record_task_finished(job_id, task_id, step=step)
+
+    def record_task_problem(self, job_id: str, task_id: str, *, step: str, reason: str) -> None:
+        """Keep a failed step's reason on the job for a task whose other steps
+        are still running (e.g. its movie wasn't found but CTF was sent); the
+        task finishes when they report back."""
+        with session_local() as db:
+            job = self._get_or_404(db, job_id, lock=True)
+            processed = dict(job.processed_json or {})
+            failures = dict(processed.get("failed_tasks") or {})
+            failures[task_id] = {"step": step, "reason": reason[:500]}
+            processed["failed_tasks"] = failures
+            job.processed_json = processed
+            db.commit()
 
     def settle_if_done(self, job_id: str) -> Optional[str]:
         """Settle a job whose tasks have all finished (used at startup for jobs
@@ -548,7 +621,7 @@ class JobManager:
     def cancel_job(self, job_id: str, *, reason: str = "Cancelled by user") -> Dict[str, Any]:
         """Mark a job cancelled in the DB. Call after a cooperative stop."""
         with session_local() as db:
-            job = self._get_or_404(db, job_id)
+            job = self._get_or_404(db, job_id, lock=True)
             job.status_id = STATUS_CANCELLED
             job.end_date = datetime.utcnow()
             processed = dict(job.processed_json or {})
@@ -592,7 +665,9 @@ class JobManager:
         # lock=True holds the row until commit, so concurrent task reports
         # (import worker and backend) can't overwrite each other's counts.
         query = db.query(ImageJob).filter(ImageJob.oid == uuid.UUID(job_id))
-        job = (query.with_for_update() if lock else query).first()
+        # A locking read sees the latest committed row; populate_existing
+        # makes the session use it instead of an earlier (snapshot) copy.
+        job = (query.with_for_update().populate_existing() if lock else query).first()
         if job is None:
             raise LookupError(f"Job {job_id} not found")
         return job
